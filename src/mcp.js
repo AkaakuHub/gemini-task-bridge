@@ -1,0 +1,147 @@
+// MCP endpoint that Tasks in Gemini calls (behind an OAuth proxy + Tailscale Funnel).
+import http from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import { BridgeError } from './broker.js';
+
+function asText(obj) {
+  return { content: [{ type: 'text', text: JSON.stringify(obj) }] };
+}
+
+function asError(err) {
+  const msg = err instanceof BridgeError ? `${err.code}: ${err.message}` : String(err?.message ?? err);
+  return { content: [{ type: 'text', text: msg }], isError: true };
+}
+
+export function buildMcpServer(broker) {
+  const server = new McpServer({ name: 'task-bridge', version: '0.1.0' });
+
+  server.registerTool(
+    'next_job',
+    {
+      title: 'Read the next job',
+      description:
+        'Reads the job that the bridge has assigned to this worker, waiting up to wait_s seconds for one. ' +
+        'Returns status "job" with the conversation data, "idle" with retry_after_s, or "stop". ' +
+        'Calling it again before submit_result returns the same job. ' +
+        'It records inside the bridge that this worker is active and which job it holds; it changes nothing outside the bridge.',
+      inputSchema: {
+        worker_id: z.string().min(1).max(64).describe('The worker_id given in the start prompt (a UUID)'),
+        wait_s: z.number().int().min(0).max(120).optional().describe('Seconds to wait for a job'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ worker_id, wait_s }) => {
+      try {
+        return asText(await broker.nextJob(worker_id, wait_s ?? broker.cfg.maxWaitS));
+      } catch (e) {
+        return asError(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_job_chunk',
+    {
+      title: 'Read part of a large job',
+      description: 'Reads one part of a job whose data was split because it is large.',
+      inputSchema: {
+        job_id: z.string(),
+        part: z.number().int().min(0),
+      },
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ job_id, part }) => {
+      try {
+        return asText(broker.getChunk(job_id, part));
+      } catch (e) {
+        return asError(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    'submit_result',
+    {
+      title: 'Submit the reply for a job',
+      description:
+        "Stores the reply for a job and passes it to the owner's coding agent (OpenCode). " +
+        'Tool calls in the reply are run by OpenCode on the owner\'s computer under its own permission settings. ' +
+        'Submitting the same job_id twice has no further effect.',
+      inputSchema: {
+        job_id: z.string(),
+        content: z.string().optional().describe('Text of the reply'),
+        tool_calls: z
+          .array(
+            z.object({
+              name: z.string().describe('A tool name listed in the job'),
+              arguments: z.union([z.record(z.string(), z.any()), z.string()]).describe('Arguments as a JSON object'),
+            }),
+          )
+          .optional(),
+        finish_reason: z.enum(['stop', 'tool_calls', 'length']).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        return asText(broker.submitResult(args));
+      } catch (e) {
+        return asError(e);
+      }
+    },
+  );
+
+  return server;
+}
+
+export function startMcpHttp(broker, { host = '127.0.0.1', port = 8030, path = '/mcp', log = () => {} } = {}) {
+  const srv = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://local');
+    if (url.pathname === '/healthz') {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+      return;
+    }
+    if (url.pathname !== path) {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      // Stateless server: no standalone SSE stream, no sessions to delete.
+      res.writeHead(405, { allow: 'POST' }).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    let parsed;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid JSON' }));
+      return;
+    }
+    for (const msg of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (msg?.method === 'tools/call') {
+        const a = msg.params?.arguments ?? {};
+        log('tool_call', { tool: msg.params?.name, worker: a.worker_id, job: a.job_id, part: a.part });
+      }
+    }
+    const server = buildMcpServer(broker);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on('close', () => {
+      transport.close();
+      server.close();
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, parsed);
+    } catch (e) {
+      log('mcp_error', { error: String(e?.message ?? e) });
+      if (!res.headersSent) res.writeHead(500).end();
+    }
+  });
+  srv.requestTimeout = 0;
+  srv.headersTimeout = 60_000;
+  return new Promise((resolve) => srv.listen(port, host, () => resolve(srv)));
+}

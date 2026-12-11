@@ -1,0 +1,40 @@
+#!/usr/bin/env node
+// Starts the OpenAI-compatible endpoint for OpenCode and the MCP endpoint for Tasks in Gemini.
+import { Broker } from './broker.js';
+import { startOpenAiHttp } from './openai.js';
+import { startMcpHttp } from './mcp.js';
+import { WorkerRegistry } from './workers.js';
+import { announcePrompt } from './announce.js';
+import os from 'node:os';
+import path from 'node:path';
+
+const env = process.env;
+const num = (v, d) => (v ? Number(v) : d);
+
+const log = (event, data) => console.log(new Date().toISOString(), event, JSON.stringify(data));
+
+const stateDir = env.BRIDGE_STATE_DIR ?? path.join(os.homedir(), '.config', 'gemini-task-bridge');
+const registry = new WorkerRegistry(path.join(stateDir, 'workers.json'));
+
+const broker = new Broker({
+  isKnownWorker: (id) => registry.has(id),
+  // Every new OpenCode conversation: issue a worker_id and show the start prompt for its own Tasks.
+  mintWorker: () => {
+    const id = registry.add();
+    log('worker', { worker: id, event: 'minted' });
+    announcePrompt(id, { reason: 'OpenCode で新しい会話が始まりました。新しい Tasks を開いてこれを貼ってください。' });
+    return id;
+  },
+  maxWaitS: num(env.BRIDGE_MAX_WAIT_S, 50),
+  jobTimeoutMs: num(env.BRIDGE_JOB_TIMEOUT_S, 900) * 1000,
+  workerStaleMs: num(env.BRIDGE_WORKER_STALE_S, 180) * 1000,
+  idleStopMs: num(env.BRIDGE_IDLE_STOP_S, 1800) * 1000,
+  chunkChars: num(env.BRIDGE_CHUNK_CHARS, 32768),
+  log,
+});
+
+const apiPort = num(env.BRIDGE_API_PORT, 8790);
+const mcpPort = num(env.BRIDGE_MCP_PORT, 8030);
+await startOpenAiHttp(broker, { port: apiPort, log });
+await startMcpHttp(broker, { port: mcpPort, log });
+log('listening', { openai: `http://127.0.0.1:${apiPort}/v1`, mcp: `http://127.0.0.1:${mcpPort}/mcp` });

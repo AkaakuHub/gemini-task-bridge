@@ -1,0 +1,11 @@
+node_modules/
+# Local state and secrets: never commit
+.config/
+gemini-task-bridge-proxy/
+workers.json
+store.json
+owner_code
+master_bearer
+cookie_secret
+*.log
+.env

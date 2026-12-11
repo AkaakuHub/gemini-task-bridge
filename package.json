@@ -1,0 +1,24 @@
+{
+  "name": "gemini-task-bridge",
+  "version": "0.1.0",
+  "description": "Lets OpenCode use Tasks in Gemini as its model through an MCP custom app",
+  "main": "src/main.js",
+  "scripts": {
+    "up": "node tools/up.js",
+    "down": "node tools/up.js down",
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js",
+    "fake": "node tools/fake-gemini.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  }
+}

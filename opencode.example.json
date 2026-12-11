@@ -1,0 +1,41 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "compaction": {
+    "auto": false
+  },
+  "provider": {
+    "gemini-bridge": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Gemini Tasks bridge",
+      "options": {
+        "baseURL": "http://127.0.0.1:8790/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "task": {
+          "name": "Gemini Tasks (task)",
+          "limit": {
+            "context": 1000000,
+            "output": 65536
+          }
+        },
+        "swarm": {
+          "name": "Gemini Tasks (swarm)",
+          "limit": {
+            "context": 1000000,
+            "output": 65536
+          }
+        },
+        "title": {
+          "name": "Local title (no Gemini)",
+          "limit": {
+            "context": 200000,
+            "output": 100
+          }
+        }
+      }
+    }
+  },
+  "model": "gemini-bridge/task",
+  "small_model": "gemini-bridge/title"
+}
