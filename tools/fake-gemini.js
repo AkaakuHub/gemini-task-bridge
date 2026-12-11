@@ -100,7 +100,6 @@ async function runWorker(workerId, isSub = false) {
     }
     if (r.status === 'idle') {
       if (process.env.FAKE_LOG_IDLE) console.log(`[${workerId}] idle ${JSON.stringify(r)}`);
-      if (r.retry_after_s) await new Promise((res) => setTimeout(res, Math.min(r.retry_after_s, 5) * 1000));
       continue;
     }
     const job = await readJob(r);

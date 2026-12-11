@@ -5,14 +5,14 @@ import { chainHashes, sha256, stableStringify, splitSystem } from './hash.js';
 import { toolNames } from './tools.js';
 
 export const DEFAULTS = {
-  maxWaitS: 50, // longest next_job long-poll
+  maxWaitS: 240, // longest next_job long-poll (lowered by itself if the caller gives up sooner)
   jobTimeoutMs: 15 * 60 * 1000, // Gemini has this long to submit a result
   workerStaleMs: 3 * 60 * 1000, // no next_job for this long = worker gone
-  idleStopMs: 30 * 60 * 1000, // tell a worker to stop after this much quiet
+  idleStopMs: 0, // tell a worker to stop after this much quiet (0: never; a stopped Tasks does not wake up by itself)
   chunkChars: 32 * 1024, // split job payloads larger than this
   reuseIdle: false, // reuse live idle workers for new conversations instead of minting new Tasks
-  toolWaitStopMs: 15 * 60_000, // tell the Tasks to stop when OpenCode runs one tool step for this long
-  subWaitS: 20, // longest next_job long-poll for a sub-agent worker
+  toolWaitStopMs: 0, // tell the Tasks to stop when OpenCode runs one tool step for this long (0: never)
+  subWaitS: 120, // longest next_job long-poll for a sub-agent worker
   subDoneWaitMs: 5_000, // a sub-agent whose conversation has ended is told to stop after this
   respawnMs: 120_000, // ask the parent again if a sub-agent has not called next_job by then
   hideTools: [], // OpenCode tools Gemini is not offered (and may not call)
@@ -35,6 +35,7 @@ export class Broker {
     this.workers = new Map(); // id -> {id, lastSeen, lastJobAt, laneId}
     this.lanes = new Map(); // id -> lane
     this.jobs = new Map(); // id -> job
+    this.waitCapS = null; // learned from callers that gave up on a long-poll before it ended
     this.minted = new Set(); // worker ids issued for a conversation whose Tasks has not called next_job yet
     // Sub-agent workers: one per OpenCode sub-agent session. A sub-agent that the parent Tasks starts
     // polls with this id itself, so the sub-agent's conversation never goes through the parent's context.
@@ -174,6 +175,15 @@ export class Broker {
   // ---------- Gemini side ----------
 
   // Long-poll for the job assigned to this worker. Repeated calls return the same job.
+  // A next_job call was dropped by the caller (Gemini, the OAuth proxy or the tunnel) after waitedS
+  // seconds while the bridge was still waiting. Keep later long-polls under that.
+  noteEarlyClose(waitedS) {
+    const limit = Math.min(this.cfg.maxWaitS, this.waitCapS ?? Infinity);
+    if (waitedS < 5 || waitedS >= limit) return;
+    this.waitCapS = Math.max(10, Math.floor(waitedS) - 5);
+    this.log('wait_cap', { dropped_after_s: Math.round(waitedS), now_s: this.waitCapS });
+  }
+
   async nextJob(workerId, waitS = this.cfg.maxWaitS, { resendFull = false } = {}) {
     if (!workerId || typeof workerId !== 'string') {
       throw new BridgeError('bad_worker', 'worker_id is required');
@@ -189,7 +199,7 @@ export class Broker {
     w.stopped = false;
     if (sw) sw.state = 'active';
     this.#sweep();
-    const maxWait = sw ? this.cfg.subWaitS : this.cfg.maxWaitS;
+    const maxWait = Math.min(sw ? this.cfg.subWaitS : this.cfg.maxWaitS, this.waitCapS ?? Infinity);
     const deadline = this.now() + Math.min(Math.max(waitS, 0), maxWait) * 1000;
     for (;;) {
       const spawn = sw ? null : this.#spawnNotice(w.id);
@@ -219,7 +229,7 @@ export class Broker {
     }
     const quiet = this.now() - w.lastJobAt;
     const waiting = this.#waitingFor(w.id);
-    if (!sw && waiting.conversation === 'opencode_running_tools' && waiting.since_s * 1000 >= this.cfg.toolWaitStopMs) {
+    if (!sw && this.cfg.toolWaitStopMs && waiting.conversation === 'opencode_running_tools' && waiting.since_s * 1000 >= this.cfg.toolWaitStopMs) {
       // A long command in OpenCode: stop rather than spend steps on idle calls.
       w.stopped = true;
       return {
@@ -227,14 +237,15 @@ export class Broker {
         reason: `OpenCode has been running ${waiting.tools.join(', ') || 'tools'} for ${Math.round(waiting.since_s / 60)} minutes. Stop now. When it finishes, OpenCode shows a short message to paste here to go on.`,
       };
     }
-    if (!sw && quiet >= this.cfg.idleStopMs) {
+    if (!sw && this.cfg.idleStopMs && quiet >= this.cfg.idleStopMs) {
       w.stopped = true;
       return {
         status: 'stop',
         reason: `no work for ${Math.round(quiet / 60000)} minutes. If OpenCode sends more later, it shows a short message to paste here to go on.`,
       };
     }
-    return { status: 'idle', retry_after_s: this.#backoff(quiet), ...waiting };
+    // Kept short: every idle call is a step for the Tasks. The wait itself happens inside the call.
+    return { status: 'idle', ...waiting };
   }
 
   getChunk(jobId, part) {
@@ -657,14 +668,6 @@ export class Broker {
       payload_json_part: job.chunks[part],
       note: part + 1 < job.chunks.length ? `call ${this.tools.getJobChunk} with part ${part + 1}; join the parts in order and parse as JSON` : 'last part',
     };
-  }
-
-  #backoff(quietMs) {
-    if (quietMs < 60_000) return 0;
-    if (quietMs < 5 * 60_000) return 10;
-    if (quietMs < 10 * 60_000) return 30;
-    if (quietMs < 20 * 60_000) return 60;
-    return 120;
   }
 
   #expire(jobId) {

@@ -146,7 +146,7 @@ run('proxy', py, [...pre, proxyScript()], {
   MCP_PROXY_CONF: proxyConf,
   MCP_PUBLIC_HOST: publicHost,
   MCP_STREAM_TIMEOUT: env.MCP_STREAM_TIMEOUT ?? '0',
-  MCP_UPSTREAM_TIMEOUT: env.MCP_UPSTREAM_TIMEOUT ?? '180', // next_job waits up to BRIDGE_MAX_WAIT_S
+  MCP_UPSTREAM_TIMEOUT: env.MCP_UPSTREAM_TIMEOUT ?? String(Number(env.BRIDGE_MAX_WAIT_S ?? 240) + 60), // next_job waits up to BRIDGE_MAX_WAIT_S
   PYTHONUNBUFFERED: '1',
   PYTHONUTF8: '1',
 });

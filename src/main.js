@@ -52,13 +52,13 @@ const broker = new Broker({
     if (type === 'worker_minted') lastMintedWorkerId = payload.worker_id;
     events.emit('event', type, payload);
   },
-  maxWaitS: num(env.BRIDGE_MAX_WAIT_S, 50),
+  maxWaitS: num(env.BRIDGE_MAX_WAIT_S, 240),
   jobTimeoutMs: num(env.BRIDGE_JOB_TIMEOUT_S, 900) * 1000,
   workerStaleMs: num(env.BRIDGE_WORKER_STALE_S, 180) * 1000,
-  idleStopMs: num(env.BRIDGE_IDLE_STOP_S, 1800) * 1000,
+  idleStopMs: num(env.BRIDGE_IDLE_STOP_S, 0) * 1000,
   chunkChars: num(env.BRIDGE_CHUNK_CHARS, 32768),
   trimToolChars: num(env.BRIDGE_TRIM_TOOL_CHARS, 6000),
-  toolWaitStopMs: num(env.BRIDGE_TOOL_WAIT_STOP_S, 900) * 1000,
+  toolWaitStopMs: num(env.BRIDGE_TOOL_WAIT_STOP_S, 0) * 1000,
   hideTools: (env.BRIDGE_HIDE_TOOLS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
   subagentPrompt: (id) => subagentPrompt(id, { deviceName, extra: promptExtra }),
   log,

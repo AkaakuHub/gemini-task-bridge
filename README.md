@@ -22,7 +22,11 @@ Gemini 側の Tasks が `next_job`（またはデバイス名付き `next_job_<d
   - 既知の会話が全体の再送になったときは、ブリッジのログに `full_resend` として理由（どのメッセージが変わったか等）を出します。
 - **会話の判定**: OpenCode が付ける `x-opencode-session-id` ヘッダで会話を見分けます。ヘッダの無いクライアントでは、従来どおり履歴のハッシュで判定します。ジョブには会話ごとの `conversation_id` が付きます。
 - **サブエージェントは Tasks 内のサブエージェントが直接やり取り**: OpenCode のサブエージェント（1.x の `task` ツール、V2 の `subagent` ツール）の子セッションは、`x-opencode-parent-session-id` ヘッダで親の会話に結び付けます。新しい Tasks は作らず、子ごとに `sub-<uuid>` のワーカー id を発行し、親の Tasks の `next_job` に `status: "start_subagent"` と、そのサブエージェントに渡す `subagent_prompt` を返します。親はサブエージェントを 1 つ起動するだけで、子の会話はそのサブエージェントが自分の id で `next_job`・`submit_result` を呼んで進めます（1 回目は full、以降は差分）。親の会話に子のやり取りは入りません。子の会話が終わるとサブエージェントには `stop` が返ります。2 分たってもサブエージェントが来ないとき、または止まったときは、親にもう一度 `start_subagent` を返し、全体を送り直します。OpenCode 1.19.6 と V2 2.5.1 の両方で、偽の Tasks を使った通し確認をしています。
-- **長い処理と待機**: 待機中の `next_job` は `conversation`（`opencode_running_tools` / `waiting_for_user` / `none`）と経過秒数を返します。OpenCode が 1 つのツール実行に 15 分以上かかっているとき（`BRIDGE_TOOL_WAIT_STOP_S`）や仕事が 30 分ないときは `stop` を返し、Tasks のステップを使い切らないようにします。止まった Tasks の会話に次のリクエストが来ると、OpenCode の返答の先頭に「その Tasks に送る再開の 1 行」を表示します（TUI プラグインはコピーとトーストも行います）。開始プロンプトでは、長いコマンドをバックグラウンドで動かしてログに書き、コマンド・PID・ログの場所を `.gtb/long-jobs.md` に残し、ログの末尾だけを読むよう指示しています（Desktop Commander の `start_process` / `read_process_output` の考え方を参考にしました）。
+- **長い処理と待機**: Tasks には `stop` を返さず、張り付いたまま待たせます（止めた Tasks は自分では起きないため）。
+  - `next_job` はブリッジ内で最大 240 秒待ちます（`BRIDGE_MAX_WAIT_S`）。Gemini・OAuth プロキシ・Funnel のどこかが先に接続を切ったら、その秒数より短くなるよう自動で下げ、ログに `wait_cap` を出します。
+  - 待機中の応答は `{"status":"idle","conversation":...}` だけの短いものにし、開始プロンプトで「idle ならすぐ次を呼ぶ、間に何もしない」と指示しています。`conversation` は `opencode_running_tools` / `waiting_for_user` / `none`。
+  - `BRIDGE_TOOL_WAIT_STOP_S`・`BRIDGE_IDLE_STOP_S` を設定したときだけ `stop` を返します。止まった Tasks や応答しなくなった Tasks の会話に次のリクエストが来ると、OpenCode の返答の先頭に、その Tasks に送る再開の 1 行を表示します（TUI プラグインはコピーとトーストも行います）。
+  - 開始プロンプトでは、長いコマンドをバックグラウンドで動かしてログに書き、コマンド・PID・ログの場所を `.gtb/long-jobs.md` に残し、ログの末尾だけを読むよう指示しています（Desktop Commander の `start_process` / `read_process_output` の考え方を参考にしました）。
 - **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。すでに待機中の生きた Tasks があれば、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。
 - **複数台対応（デバイス名付き MCP ツール名）**: 既定でホスト名から `next_job_<device>` / `get_job_chunk_<device>` / `submit_result_<device>` を自動生成し、複数台の PC を同じ Gemini アカウントに繋いでもツール名が競合しません（`BRIDGE_DEVICE_NAME` で上書き、空文字でサフィックス無効化）。
 - **OpenCode 画面内の UUID・状態表示**:
@@ -56,14 +60,14 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
 | `BRIDGE_DEVICE_NAME` | `os.hostname()`（正規化済み） | MCP ツール名のサフィックス（例: `next_job_takebook`）。`""` を明示するとサフィックスなし |
 | `BRIDGE_REUSE_IDLE` | `1`（有効） | `0` にすると新しい会話ごとに必ず新規 Tasks を発行 |
 | `BRIDGE_MENTION` | （なし） | 開始プロンプト先頭に付与するメンション（例: `@Task Bridge(takebook)`） |
-| `BRIDGE_MAX_WAIT_S` | `50` | `next_job` のロングポーリング上限秒数 |
+| `BRIDGE_MAX_WAIT_S` | `240` | `next_job` のロングポーリング上限秒数（接続が先に切られたら自動で下げる） |
 | `BRIDGE_JOB_TIMEOUT_S` | `900` | 1 件の返答を待つ上限秒数 |
 | `BRIDGE_WORKER_STALE_S` | `180` | この秒数ポーリングがないワーカーを stale 扱い |
-| `BRIDGE_IDLE_STOP_S` | `1800` | 仕事がないワーカーに `stop` を返すまでの秒数 |
+| `BRIDGE_IDLE_STOP_S` | `0`（返さない） | 仕事がないワーカーに `stop` を返すまでの秒数 |
 | `BRIDGE_CHUNK_CHARS` | `32768` | この文字数を超えるジョブはチャンク分割 |
 | `BRIDGE_STATE_DIR` | `~/.config/gemini-task-bridge` | 発行済み `worker_id`（`workers.json`）の保存先 |
 | `BRIDGE_TRIM_TOOL_CHARS` | `6000` | full 再送時、これより長い古いツール出力を縮める（`0` で縮めない） |
-| `BRIDGE_TOOL_WAIT_STOP_S` | `900` | OpenCode のツール実行がこの秒数続いたら Tasks に `stop` を返す |
+| `BRIDGE_TOOL_WAIT_STOP_S` | `0`（返さない） | OpenCode のツール実行がこの秒数続いたら Tasks に `stop` を返す |
 | `BRIDGE_HIDE_TOOLS` | （なし） | Gemini に見せない OpenCode ツール名（カンマ区切り、例: `subagent,task`） |
 | `BRIDGE_PROMPT_EXTRA_FILE` | （なし） | 開始プロンプトとサブエージェント用プロンプトの末尾に足す文章のファイル |
 

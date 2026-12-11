@@ -62,14 +62,28 @@ test('unknown tool names are refused so Gemini can fix them', async () => {
 });
 
 
-test('idle workers get a growing retry interval, then stop', async () => {
+test('idle replies are short; workers are never told to stop unless it is turned on', async () => {
   let t = 1_000_000;
-  const b = mk({ now: () => t, idleStopMs: 30 * 60_000 });
-  assert.equal((await b.nextJob('W1', 0)).retry_after_s, 0);
-  t += 6 * 60_000;
-  assert.equal((await b.nextJob('W1', 0)).retry_after_s, 30);
-  t += 30 * 60_000;
-  assert.equal((await b.nextJob('W1', 0)).status, 'stop');
+  const b = mk({ now: () => t });
+  assert.deepEqual(await b.nextJob('W1', 0), { status: 'idle', conversation: 'none' });
+  t += 5 * 60 * 60_000;
+  assert.equal((await b.nextJob('W1', 0)).status, 'idle');
+  const b2 = mk({ now: () => t, idleStopMs: 30 * 60_000 });
+  await b2.nextJob('W1', 0);
+  t += 31 * 60_000;
+  assert.equal((await b2.nextJob('W1', 0)).status, 'stop');
+});
+
+test('a long-poll the caller dropped early lowers later waits', async () => {
+  const logs = [];
+  const b = mk({ maxWaitS: 240, log: (e, d) => logs.push([e, d]) });
+  b.noteEarlyClose(2);
+  assert.equal(b.waitCapS, null, 'too short to tell');
+  b.noteEarlyClose(60.4);
+  assert.equal(b.waitCapS, 55);
+  b.noteEarlyClose(100);
+  assert.equal(b.waitCapS, 55, 'only ever lower');
+  assert.equal(logs.find(([e]) => e === 'wait_cap')[1].now_s, 55);
 });
 
 test('a job times out and the client gets an error', async () => {
@@ -292,7 +306,7 @@ test('split jobs say where the newest message starts', async () => {
   await r.promise;
 });
 
-test('idle says what the conversation waits for; a long tool run stops the Tasks and the next request asks to resume', async () => {
+test('idle says what the conversation waits for; with the tool-wait stop turned on, a long tool run stops the Tasks and the next request asks to resume', async () => {
   let t = 1_000_000;
   const b = mk({ now: () => t, toolWaitStopMs: 15 * 60_000 });
   const m1 = [sys, { role: 'user', content: 'render' }];
