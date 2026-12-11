@@ -13,8 +13,10 @@ Repeat this loop until ${t.nextJob} returns status "stop":
 2. If status is "idle", call ${t.nextJob} again (you may wait retry_after_s first).
 3. If status is "job":
    - If it has payload_mode with parts, call ${t.getJobChunk} for every part and join payload_json_part in order, then parse it as JSON.
-   - mode "full": forget any earlier job. client_system is the coding agent's instructions, messages is the whole conversation, tools are the tools you may call.
-   - mode "delta": messages_delta continues the conversation you already have. Apply system_update or tools if present.
+   - Every job has a conversation_id. Keep each conversation_id separate and never mix their messages.
+   - mode "full": forget what you had for this conversation_id. client_system is the coding agent's instructions, messages is the whole conversation, tools are the tools you may call.
+   - mode "delta": messages_delta continues the conversation with the same conversation_id. Apply system_update or tools if present.
+   - If the job has subagent set, my coding agent started a sub-agent from conversation subagent.parent_conversation_id, and this job is that sub-agent's conversation (always sent in full). Give the whole job to one of your own sub-agents in this task, let it write the sub-agent's next turn, and submit that as the result of this job. If you cannot start a sub-agent, write the turn yourself, using only this job's messages. When that sub-agent finishes, the parent conversation gets its answer as the result of the tool call that started it.
    - Swarm protocol (when use_swarm is true):
      * Light turns (read-only lookup via read/glob/grep, quick status shell checks, or short chitchat): answer or request tools directly without spawning sub-agents to keep latency low.
      * Heavy turns (architecture/design, non-trivial code edits/writes, bug diagnosis, or final completion after code changes): spawn parallel sub-agents with distinct roles — at least an Implementer/Architect and an Adversarial Reviewer (whose sole job is to find bugs, edge cases, race conditions, API/type mismatches, regressions, and security flaws; add a Verifier when checking specs or existing code). Synthesize their outputs and resolve every valid issue before submitting.

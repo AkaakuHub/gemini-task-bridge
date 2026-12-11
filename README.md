@@ -14,10 +14,12 @@ Gemini 側の Tasks が `next_job`（またはデバイス名付き `next_job_<d
 
 - **OpenAI 互換 API (`127.0.0.1:8790/v1`)**: `task` / `swarm` / `title` の 3 モデルを提供。`title` はローカルで即答するため Tasks を消費しません。
 - **差分送信 (`mode: delta`)**: 同じ OpenCode 会話は同じ Tasks に割り当て、毎回差分だけを送ります（巻き戻し・編集・手動圧縮時は `mode: full` で再送）。
+- **会話の判定**: OpenCode が付ける `x-opencode-session-id` ヘッダで会話を見分けます。ヘッダの無いクライアントでは、従来どおり履歴のハッシュで判定します。ジョブには会話ごとの `conversation_id` が付きます。
+- **サブエージェントは親と同じ Tasks の中で処理**: OpenCode のサブエージェント（1.x の `task` ツール、V2 の `subagent` ツール）の子セッションは、`x-opencode-parent-session-id` ヘッダで親の会話に結び付け、新しい Tasks や UUID は作りません。親と同じ Tasks に `subagent`（`parent_conversation_id`）の印を付けて毎回 `mode: full` で送り、Tasks はそれを自分のサブエージェントに渡して返答を作ります。子が動いている間、その Tasks は別の会話に再利用されません。OpenCode 1.19.6 と V2 2.5.1 の両方で、偽の Tasks を使った通し確認をしています。
 - **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。すでに待機中の生きた Tasks があれば、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。
 - **複数台対応（デバイス名付き MCP ツール名）**: 既定でホスト名から `next_job_<device>` / `get_job_chunk_<device>` / `submit_result_<device>` を自動生成し、複数台の PC を同じ Gemini アカウントに繋いでもツール名が競合しません（`BRIDGE_DEVICE_NAME` で上書き、空文字でサフィックス無効化）。
 - **OpenCode 画面内の UUID・状態表示**:
-  - 新規 Tasks 待機時に `reasoning_content` ストリームで `worker_id` を即表示（プラグイン不要）
+  - 新規 Tasks 待機時に、開始プロンプト全文を OpenCode の返答の先頭に `--- gemini-task-bridge: start prompt ---` から `--- gemini-task-bridge: end ---` までのブロックで表示します（プラグイン不要）。このブロックは次のリクエストでブリッジが取り除くので、Gemini には送られず、差分送信も崩れません。`reasoning_content` は OpenCode の TUI で既定では表示されない（`thinking_mode` の既定が hide）ため使っていません。
   - 同梱の OpenCode V2 TUI プラグイン（`opencode-plugin/`）を入れると、フッター常時ステータス表示・トースト通知・クリップボード自動コピー・`/bridge` / `/bridge-release` コマンドが使えます
 - **WSL クリップボード対応**: WSL 環境を自動検出し、`powershell.exe`（UTF-8 `Set-Clipboard`）経由で文字化けなく Windows クリップボードへコピーします。
 - **Swarm 階層型＋敵対的レビュープロトコル**: `gemini-bridge/swarm` 利用時、軽い参照ターンは低レイテンシで即応答し、設計・実装・最終確認ターンでは実装担当と敵対的レビュアーの並列サブエージェントを起動するよう開始プロンプトに組み込んでいます。

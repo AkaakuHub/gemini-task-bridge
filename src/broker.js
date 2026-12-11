@@ -41,7 +41,10 @@ export class Broker {
   // Returns {promise, cancel}. promise resolves to {content, tool_calls, finish_reason}.
   // One conversation stays on one worker (Tasks session) and gets deltas.
   // swarm only adds a flag asking that Tasks to use its own swarm for this turn.
-  submitRequest({ swarm = false, messages, tools = [] }) {
+  // sessionId / parentSessionId come from OpenCode's x-opencode-session-id and
+  // x-opencode-parent-session-id headers. A sub-agent session (one with a parent) goes to
+  // its parent's Tasks, marked as a sub-agent conversation, instead of a new Tasks.
+  submitRequest({ swarm = false, messages, tools = [], sessionId = null, parentSessionId = null }) {
     if (!Array.isArray(messages) || messages.length === 0) {
       throw new BridgeError('bad_request', 'messages is empty');
     }
@@ -56,15 +59,32 @@ export class Broker {
     const toolsHash = sha256(stableStringify(toolDefs));
 
     let payload;
-    let lane = this.#findContinuation(hashes);
-    if (lane) {
-      payload = { mode: 'delta', messages_delta: convo.slice(lane.sentLen) };
-      if (lane.systemHash !== systemHash) payload.system_update = system;
-      if (lane.toolsHash !== toolsHash) payload.tools = toolDefs;
-    } else {
-      // Undo, edit or manual compaction of a known conversation: same Tasks, full resend.
-      lane = this.#findRewound(hashes) ?? this.#newLane();
+    const parent = parentSessionId ? this.#laneBySession(parentSessionId) : null;
+    let lane;
+    if (parent && parent.workerId) {
+      // A sub-agent of a conversation we know: same Tasks as the parent, always in full,
+      // so the Tasks can hand the whole sub-agent conversation to one of its own sub-agents.
+      lane = this.#laneBySession(sessionId);
+      if (!lane || lane.parentLaneId !== parent.id) {
+        if (lane) this.#dropLane(lane.id);
+        lane = this.#newLane({ sessionId, parentLaneId: parent.id });
+        lane.workerId = parent.workerId;
+      }
       payload = { mode: 'full', client_system: system, messages: convo, tools: toolDefs };
+      payload.subagent = { parent_conversation_id: parent.id };
+    } else {
+      const own = sessionId ? this.#laneBySession(sessionId) : null;
+      lane = own ? (this.#continues(own, hashes) ? own : null) : this.#findContinuation(hashes, sessionId);
+      if (lane) {
+        payload = { mode: 'delta', messages_delta: convo.slice(lane.sentLen) };
+        if (lane.systemHash !== systemHash) payload.system_update = system;
+        if (lane.toolsHash !== toolsHash) payload.tools = toolDefs;
+      } else {
+        // Undo, edit or manual compaction of a known conversation: same Tasks, full resend.
+        lane = (own && !own.busy ? own : null) ?? this.#findRewound(hashes, sessionId) ?? this.#newLane({ sessionId });
+        if (sessionId && !lane.sessionId) lane.sessionId = sessionId;
+        payload = { mode: 'full', client_system: system, messages: convo, tools: toolDefs };
+      }
     }
     if (swarm) payload.use_swarm = true;
     const mode = swarm ? 'swarm' : 'task';
@@ -88,6 +108,7 @@ export class Broker {
     };
     lane.busy = true;
     lane.dirty = false;
+    lane.awaitingTools = false;
     lane.lastActive = this.now();
     let resolve, reject;
     job.promise = new Promise((res, rej) => {
@@ -101,7 +122,7 @@ export class Broker {
     this.jobs.set(job.id, job);
     this.#encodeChunks(job);
     this.#dispatch(job);
-    this.log('request', { job: job.id, lane: job.laneId, mode, payload: payload.mode, convo: convo.length });
+    this.log('request', { job: job.id, lane: job.laneId, mode, payload: payload.mode, convo: convo.length, ...(payload.subagent ? { subagent_of: payload.subagent.parent_conversation_id } : {}) });
     return {
       jobId: job.id,
       workerId: job.workerId,
@@ -199,13 +220,14 @@ export class Broker {
     if (lane) {
       const assistant = { role: 'assistant', content: result.content.trim() };
       if (calls.length) assistant.tool_calls = calls.map((c) => ({ ...c, arguments: stableStringify(JSON.parse(c.arguments)) }));
-      const history = [...job.convo, assistant];
+      const history = assistant.content || calls.length ? [...job.convo, assistant] : [...job.convo];
       lane.hashes = chainHashes(history);
       lane.sentLen = history.length;
       lane.sentHash = lane.hashes.at(-1);
       lane.systemHash = job.systemHash;
       lane.toolsHash = job.toolsHash;
       lane.busy = false;
+      lane.awaitingTools = calls.length > 0;
       lane.lastActive = this.now();
     }
     this.log('result', { job: job.id, lane: job.laneId, worker: job.workerId, tool_calls: calls.length });
@@ -241,6 +263,8 @@ export class Broker {
       lanes: [...this.lanes.values()].map((l) => ({
         id: l.id,
         worker: l.workerId,
+        session: l.sessionId ?? null,
+        subagent_of: l.parentLaneId ?? null,
         sent_len: l.sentLen,
         busy: l.busy,
         idle_s: Math.round((this.now() - l.lastActive) / 1000),
@@ -260,9 +284,12 @@ export class Broker {
     }
   }
 
-  #newLane() {
+  #newLane({ sessionId = null, parentLaneId = null } = {}) {
     const lane = {
       id: 'lane_' + randomUUID().slice(0, 8),
+      sessionId,
+      parentLaneId,
+      awaitingTools: false,
       workerId: null,
       hashes: [],
       sentLen: 0,
@@ -277,25 +304,40 @@ export class Broker {
     return lane;
   }
 
+  #laneBySession(sessionId) {
+    if (!sessionId) return null;
+    for (const lane of this.lanes.values()) if (lane.sessionId === sessionId) return lane;
+    return null;
+  }
+
+  // Lanes a request without a known session may match by content: main lanes of other
+  // clients (no session id) or of the same session.
+  #matchable(lane, sessionId) {
+    return !lane.parentLaneId && (!lane.sessionId || lane.sessionId === sessionId);
+  }
+
   // A request continues a lane when its first sentLen messages hash to what we sent last time.
   // The lane keeps its worker even if that Tasks is paused: the job waits for it to come back.
-  #findContinuation(hashes) {
+  #continues(lane, hashes) {
+    if (lane.busy || lane.dirty || !lane.workerId || lane.sentLen === 0) return false;
+    if (hashes.length <= lane.sentLen) return false;
+    return hashes[lane.sentLen - 1] === lane.sentHash;
+  }
+
+  #findContinuation(hashes, sessionId = null) {
     for (const lane of this.lanes.values()) {
-      if (lane.busy || lane.dirty || !lane.workerId || lane.sentLen === 0) continue;
-      if (hashes.length <= lane.sentLen) continue;
-      if (hashes[lane.sentLen - 1] !== lane.sentHash) continue;
-      return lane;
+      if (this.#matchable(lane, sessionId) && this.#continues(lane, hashes)) return lane;
     }
     return null;
   }
 
   // The same conversation after an undo, edit, cancel or manual compaction:
   // it shares at least the first two messages (user + reply) with a lane.
-  #findRewound(hashes) {
+  #findRewound(hashes, sessionId = null) {
     let best = null;
     let bestLen = 1;
     for (const lane of this.lanes.values()) {
-      if (lane.busy || !lane.workerId) continue;
+      if (lane.busy || !lane.workerId || !this.#matchable(lane, sessionId)) continue;
       let k = 0;
       while (k < hashes.length && k < lane.hashes.length && hashes[k] === lane.hashes[k]) k++;
       if (k > bestLen) {
@@ -312,10 +354,7 @@ export class Broker {
     for (const w of this.workers.values()) {
       if (this.#isStale(w)) continue;
       if (this.#jobFor(w.id)) continue;
-      if (w.laneId) {
-        const lane = this.lanes.get(w.laneId);
-        if (lane?.busy) continue;
-      }
+      if (this.#workerInUse(w.id)) continue;
       const isWaiting = this.waiters.has(w.id);
       if (
         !best ||
@@ -329,12 +368,24 @@ export class Broker {
     return best;
   }
 
+  // A worker is in use while any of its conversations has a job running, or its conversation
+  // is waiting for OpenCode to run tools (a sub-agent may still be working) and was active recently.
+  #workerInUse(workerId) {
+    for (const lane of this.lanes.values()) {
+      if (lane.workerId !== workerId) continue;
+      if (lane.busy) return true;
+      if (lane.awaitingTools && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
+      if (lane.parentLaneId && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
+    }
+    return false;
+  }
+
   #touchWorker(id) {
     let w = this.workers.get(id);
     if (!w) {
       w = { id, lastSeen: this.now(), lastJobAt: this.now(), laneId: null };
       // A minted worker may already have a conversation waiting for it.
-      for (const lane of this.lanes.values()) if (lane.workerId === id) w.laneId = lane.id;
+      for (const lane of this.lanes.values()) if (lane.workerId === id && !lane.parentLaneId) w.laneId = lane.id;
       this.workers.set(id, w);
       this.minted.delete(id);
       this.log('worker', { worker: id, event: 'joined' });
@@ -383,7 +434,7 @@ export class Broker {
     if (job.laneId) {
       const lane = this.lanes.get(job.laneId);
       lane.workerId = workerId;
-      if (w) w.laneId = lane.id;
+      if (w && !lane.parentLaneId) w.laneId = lane.id;
     }
     const wake = this.waiters.get(workerId);
     if (wake) wake();
@@ -405,7 +456,7 @@ export class Broker {
 
   #jobView(job, part) {
     if (!job.fetchedAt) job.fetchedAt = this.now();
-    const head = { status: 'job', job_id: job.id, request_mode: job.mode };
+    const head = { status: 'job', job_id: job.id, conversation_id: job.laneId, request_mode: job.mode };
     if (!job.chunks) return { ...head, ...job.payload };
     if (!Number.isInteger(part) || part < 0 || part >= job.chunks.length) {
       throw new BridgeError('bad_part', `part must be 0..${job.chunks.length - 1}`);
@@ -460,6 +511,7 @@ export class Broker {
   #dropLane(laneId) {
     const lane = this.lanes.get(laneId);
     if (!lane) return;
+    for (const child of [...this.lanes.values()]) if (child.parentLaneId === laneId) this.lanes.delete(child.id);
     const w = lane.workerId ? this.workers.get(lane.workerId) : null;
     if (w && w.laneId === laneId) w.laneId = null;
     this.lanes.delete(laneId);

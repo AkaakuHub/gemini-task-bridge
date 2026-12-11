@@ -297,3 +297,89 @@ test('onEvent emits lifecycle events in order', async () => {
     ['worker_minted', 'job_queued', 'worker_joined', 'job_done', 'worker_released'],
   );
 });
+
+test('an OpenCode sub-agent session goes to its parent Tasks, in full and marked, without a new id', async () => {
+  const b = mk({ reuseIdle: true });
+  const m1 = [sys, { role: 'user', content: 'hello' }];
+  const r1 = b.submitRequest({ messages: m1, tools, sessionId: 'ses_P' });
+  const j1 = await b.nextJob('W1', 1);
+  assert.equal(j1.mode, 'full');
+  b.submitResult({ job_id: j1.job_id, tool_calls: [{ name: 'bash', arguments: { command: 'task' } }] });
+  const call = (await r1.promise).tool_calls[0];
+
+  // OpenCode runs the task tool: a child session with the parent header.
+  const c1 = [sys, { role: 'user', content: 'CHILD find x' }];
+  const rc1 = b.submitRequest({ messages: c1, tools, sessionId: 'ses_C', parentSessionId: 'ses_P' });
+  assert.equal(rc1.workerId, 'W1', 'same Tasks as the parent');
+  assert.equal(rc1.waitingForNewTasks, false);
+  const jc1 = await b.nextJob('W1', 1);
+  assert.equal(jc1.mode, 'full');
+  assert.equal(jc1.subagent.parent_conversation_id, j1.conversation_id);
+  assert.notEqual(jc1.conversation_id, j1.conversation_id);
+  b.submitResult({ job_id: jc1.job_id, tool_calls: [{ name: 'bash', arguments: { command: 'grep x' } }] });
+  const ccall = (await rc1.promise).tool_calls[0];
+
+  // A new session meanwhile must not take W1, which is busy with the sub-agent.
+  const other = b.submitRequest({ messages: [sys, { role: 'user', content: 'unrelated' }], tools, sessionId: 'ses_O' });
+  assert.equal(other.workerId, 'W2');
+
+  // The child's next turn is full again, on W1.
+  const c2 = [...c1, { role: 'assistant', content: '', tool_calls: [{ id: ccall.id, type: 'function', function: { name: 'bash', arguments: ccall.arguments } }] }, { role: 'tool', tool_call_id: ccall.id, content: 'x.js' }];
+  const rc2 = b.submitRequest({ messages: c2, tools, sessionId: 'ses_C', parentSessionId: 'ses_P' });
+  const jc2 = await b.nextJob('W1', 1);
+  assert.equal(jc2.mode, 'full');
+  assert.equal(jc2.conversation_id, jc1.conversation_id);
+  assert.equal(jc2.messages.length, 3);
+  b.submitResult({ job_id: jc2.job_id, content: 'found in x.js' });
+  await rc2.promise;
+
+  // The parent gets the task result and continues with a delta.
+  const m2 = [...m1, { role: 'assistant', content: null, tool_calls: [{ id: call.id, type: 'function', function: { name: 'bash', arguments: call.arguments } }] }, { role: 'tool', tool_call_id: call.id, content: 'found in x.js' }];
+  const r2 = b.submitRequest({ messages: m2, tools, sessionId: 'ses_P' });
+  const j2 = await b.nextJob('W1', 1);
+  assert.equal(j2.mode, 'delta');
+  assert.equal(j2.conversation_id, j1.conversation_id);
+  assert.equal(j2.subagent, undefined);
+  b.submitResult({ job_id: j2.job_id, content: 'ok' });
+  await r2.promise;
+  other.promise.catch(() => {});
+  b.cancel(other.jobId);
+});
+
+test('session ids keep two conversations with the same opening apart', async () => {
+  const b = mk();
+  const m = [sys, { role: 'user', content: 'hi' }];
+  const ra = b.submitRequest({ messages: m, tools, sessionId: 'ses_A' });
+  const ja = await b.nextJob('W1', 1);
+  b.submitResult({ job_id: ja.job_id, content: 'hello' });
+  await ra.promise;
+  const next = [...m, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'more' }];
+  const rb = b.submitRequest({ messages: next, tools, sessionId: 'ses_B' });
+  assert.equal(rb.workerId, 'W2', 'another session never continues ses_A');
+  const rc = b.submitRequest({ messages: next, tools, sessionId: 'ses_A' });
+  assert.equal(rc.workerId, 'W1');
+  const jc = await b.nextJob('W1', 1);
+  assert.equal(jc.mode, 'delta');
+  rb.promise.catch(() => {});
+  b.cancel(rb.jobId);
+  b.submitResult({ job_id: jc.job_id, content: 'x' });
+  await rc.promise;
+});
+
+test('the start prompt the bridge put in a reply is cut out before hashing and before Gemini', async () => {
+  const { bridgeNote } = await import('../src/hash.js');
+  const b = mk();
+  const m1 = [sys, { role: 'user', content: 'hello' }];
+  const r1 = b.submitRequest({ messages: m1, tools, sessionId: 'ses_N' });
+  const j1 = await b.nextJob('W1', 1);
+  b.submitResult({ job_id: j1.job_id, content: 'answer' });
+  await r1.promise;
+  // OpenCode sends back what it showed: the note followed by Gemini's answer.
+  const m2 = [...m1, { role: 'assistant', content: bridgeNote('paste this\n```text\nYou are a worker\n```') + 'answer' }, { role: 'user', content: 'next' }];
+  const r2 = b.submitRequest({ messages: m2, tools, sessionId: 'ses_N' });
+  const j2 = await b.nextJob('W1', 1);
+  assert.equal(j2.mode, 'delta');
+  assert.deepEqual(j2.messages_delta, [{ role: 'user', content: 'next' }]);
+  b.submitResult({ job_id: j2.job_id, content: 'ok' });
+  await r2.promise;
+});

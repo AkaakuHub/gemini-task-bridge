@@ -32,7 +32,7 @@ const toolNextJob = findTool('next_job');
 const toolGetChunk = findTool('get_job_chunk');
 const toolSubmitResult = findTool('submit_result');
 
-const transcript = []; // what this "Tasks session" has seen, like Gemini's own context
+const transcripts = new Map(); // conversation_id -> what this "Tasks session" has seen for it
 
 async function call(name, args) {
   const r = await client.callTool({ name, arguments: args });
@@ -49,11 +49,23 @@ async function readJob(first) {
 }
 
 function decide(job) {
-  if (job.mode === 'full') transcript.length = 0;
+  const key = job.conversation_id ?? 'main';
+  if (job.mode === 'full' || !transcripts.has(key)) transcripts.set(key, []);
+  const transcript = transcripts.get(key);
   const msgs = job.mode === 'full' ? job.messages : job.messages_delta;
   transcript.push(...msgs);
   const last = transcript.at(-1);
   const tools = (job.tools ?? []).map((t) => t.name);
+  if (job.subagent) {
+    // Stands in for a sub-agent inside the Tasks.
+    return { content: `fake-gemini sub-agent for ${job.conversation_id} (parent ${job.subagent.parent_conversation_id}) answered: ${String(transcript.find((m) => m.role === 'user')?.content ?? '').slice(0, 80)}` };
+  }
+  // OpenCode 1.x calls its sub-agent tool "task", V2 calls it "subagent".
+  if (last?.role === 'user' && /subagent|サブエージェント/i.test(last.content ?? '')) {
+    const args = { description: 'Look around', prompt: 'List what is in this folder' };
+    if (tools.includes('subagent')) return { content: 'Starting a sub-agent.', tool_calls: [{ name: 'subagent', arguments: { ...args, agent: 'general' } }] };
+    if (tools.includes('task')) return { content: 'Starting a sub-agent.', tool_calls: [{ name: 'task', arguments: { ...args, subagent_type: 'general' } }] };
+  }
   if (last?.role === 'tool') {
     return { content: `fake-gemini (${workerId}) saw the tool result: ${String(last.content).slice(0, 120)}` };
   }
@@ -81,7 +93,8 @@ for (;;) {
   const job = await readJob(r);
   const size = JSON.stringify(job).length;
   const n = job.mode === 'full' ? job.messages.length : job.messages_delta.length;
-  console.log(`[${workerId}] ${job.job_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? ' use_swarm' : ''} messages=${n} chars=${size}`);
+  console.log(`[${workerId}] ${job.job_id} conv=${job.conversation_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? ' use_swarm' : ''}${job.subagent ? ' subagent_of=' + job.subagent.parent_conversation_id : ''} messages=${n} chars=${size}`);
+  if (job.mode === 'full' && process.env.FAKE_LOG_TOOLS) console.log('  tools:', JSON.stringify((job.tools ?? []).filter((t) => process.env.FAKE_LOG_TOOLS === '1' ? true : t.name === process.env.FAKE_LOG_TOOLS).map((t) => process.env.FAKE_LOG_TOOLS === '1' ? t.name : t)));
   const reply = decide(job);
   const sub = await call(toolSubmitResult, { job_id: job.job_id, ...reply });
   console.log(`[${workerId}] submitted ${job.job_id} ${JSON.stringify(sub)}`);

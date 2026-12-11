@@ -2,6 +2,7 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { BridgeError } from './broker.js';
+import { bridgeNote } from './hash.js';
 
 // Both models keep one OpenCode session on one Tasks session and send deltas.
 // swarm only asks that Tasks to use its own swarm for the turn.
@@ -24,6 +25,12 @@ export function localTitle(messages) {
 
 function sendJson(res, status, obj) {
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
+}
+
+function header(req, name) {
+  const v = req.headers[name];
+  const s = Array.isArray(v) ? v[0] : v;
+  return typeof s === 'string' && s.trim() ? s.trim() : null;
 }
 
 function writeSse(res, event, data) {
@@ -155,7 +162,13 @@ export function startOpenAiHttp(
     const { promise, cancel, workerId, waitingForNewTasks } =
       mid === 'title'
         ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {}, workerId: null, waitingForNewTasks: false }
-        : broker.submitRequest({ swarm: mode === 'swarm', messages: reqBody.messages, tools: reqBody.tools });
+        : broker.submitRequest({
+            swarm: mode === 'swarm',
+            messages: reqBody.messages,
+            tools: reqBody.tools,
+            sessionId: header(req, 'x-opencode-session-id'),
+            parentSessionId: header(req, 'x-opencode-parent-session-id'),
+          });
     const id = 'chatcmpl-' + randomUUID().slice(0, 12);
     const created = Math.floor(Date.now() / 1000);
     const model = reqBody.model ?? mode;
@@ -179,9 +192,14 @@ export function startOpenAiHttp(
             '\n\n',
         );
       if (waitingForNewTasks && workerId) {
+        // Shown in OpenCode's reply. hash.js cuts this block out again, so it never reaches Gemini
+        // and does not change the conversation's hashes.
+        const prompt = getPrompt ? getPrompt(workerId) : '';
         chunk({
           role: 'assistant',
-          reasoning_content: `Gemini Tasks 待機中 — worker_id: ${workerId}\n（開始プロンプトをクリップボードにコピーしました。新しい Tasks に貼り付けてください）\n`,
+          content: bridgeNote(
+            `新しい Tasks を開いて、下の開始プロンプトを貼ってください（worker_id: ${workerId}）。\n\n\`\`\`text\n${prompt}\n\`\`\``,
+          ),
         });
       }
       try {

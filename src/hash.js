@@ -47,10 +47,25 @@ function normArgs(args) {
   return stableStringify(args);
 }
 
+// The bridge writes the start prompt into the first reply so it shows in OpenCode.
+// It is the bridge's own text, so it is cut out again before hashing and before Gemini sees it.
+export const NOTE_BEGIN = '--- gemini-task-bridge: start prompt ---';
+export const NOTE_END = '--- gemini-task-bridge: end ---';
+const NOTE_RE = /-{3} gemini-task-bridge: start prompt -{3}[\s\S]*?-{3} gemini-task-bridge: end -{3}\n*/g;
+
+export function bridgeNote(text) {
+  return `${NOTE_BEGIN}\n${text}\n${NOTE_END}\n\n`;
+}
+
+export function stripBridgeNotes(text) {
+  return text.includes(NOTE_BEGIN) ? text.replace(NOTE_RE, '') : text;
+}
+
 // Keep only what matters for the conversation, in a stable shape.
 export function normalizeMessage(m) {
   const role = m.role === 'developer' ? 'system' : m.role;
-  const out = { role, content: textOf(m.content).trim() };
+  const raw = textOf(m.content);
+  const out = { role, content: (role === 'assistant' ? stripBridgeNotes(raw) : raw).trim() };
   if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
     out.tool_calls = m.tool_calls.map((tc) => ({
       id: tc.id,
@@ -88,6 +103,7 @@ export function splitSystem(rawMessages) {
   for (const raw of rawMessages ?? []) {
     const m = normalizeMessage(raw);
     if (m.role === 'system') system.push(m.content);
+    else if (m.role === 'assistant' && !m.content && !m.tool_calls) continue; // e.g. only the bridge's note
     else convo.push(m);
   }
   return { system: system.join('\n\n'), convo };
