@@ -383,15 +383,16 @@ test('reuseIdle=true reuses a live idle worker without minting and sends mode=fu
   const events = [];
   const b = mk({
     reuseIdle: true,
+    reuseQuietMs: 10_000,
     now: () => t,
-    workerStaleMs: 60_000,
+    workerStaleMs: 600_000,
     onEvent: (type, data) => events.push({ type, ...data }),
   });
 
   await turn(b, 'W1', [sys, { role: 'user', content: 'A' }], 'a');
+  t += 11_000; // conversation A has been quiet longer than reuseQuietMs
   const waiting = b.nextJob('W1', 1);
 
-  t += 500;
   const rB = b.submitRequest({ messages: [sys, { role: 'user', content: 'B' }], tools });
   const jB = await waiting;
   assert.equal(jB.mode, 'full');
@@ -547,4 +548,83 @@ test('the start prompt the bridge put in a reply is cut out before hashing and b
   assert.deepEqual(j2.messages_delta, [{ role: 'user', content: 'next' }]);
   b.submitResult({ job_id: j2.job_id, content: 'ok' });
   await r2.promise;
+});
+
+test('reuseIdle=true leaves a recently active conversation its Tasks; a second window gets a new one', async () => {
+  let t = 1_000;
+  const b = mk({ reuseIdle: true, reuseQuietMs: 10_000, now: () => t, workerStaleMs: 600_000 });
+  await turn(b, 'W1', [sys, { role: 'user', content: 'A' }], 'a', { sessionId: 'ses_A' });
+  t += 3_000; // A is only waiting for its user
+  const rB = b.submitRequest({ messages: [sys, { role: 'user', content: 'B' }], tools, sessionId: 'ses_B' });
+  assert.equal(rB.workerId, 'W2');
+  assert.deepEqual(b.state().waiting_for_new_tasks, ['W2']);
+  // A comes back: still W1, still a delta.
+  const rA = b.submitRequest({
+    messages: [sys, { role: 'user', content: 'A' }, { role: 'assistant', content: 'a' }, { role: 'user', content: 'A2' }],
+    tools,
+    sessionId: 'ses_A',
+  });
+  assert.equal(rA.workerId, 'W1');
+  const jA = await b.nextJob('W1', 1);
+  assert.equal(jA.mode, 'delta');
+  const jB = await b.nextJob('W2', 1);
+  assert.equal(jB.mode, 'full');
+  b.submitResult({ job_id: jA.job_id, content: 'a2' });
+  b.submitResult({ job_id: jB.job_id, content: 'b' });
+  await Promise.all([rA.promise, rB.promise]);
+});
+
+test('two conversations at once: each has its own Tasks and both long-polls wake', async () => {
+  const b = mk({ maxWaitS: 5 });
+  const rA = b.submitRequest({ messages: [sys, { role: 'user', content: 'A' }], tools, sessionId: 'ses_A' });
+  const rB = b.submitRequest({ messages: [sys, { role: 'user', content: 'B' }], tools, sessionId: 'ses_B' });
+  assert.deepEqual([rA.workerId, rB.workerId], ['W1', 'W2']);
+  const j1 = await b.nextJob('W1', 1);
+  const j2 = await b.nextJob('W2', 1);
+  b.submitResult({ job_id: j1.job_id, content: 'a' });
+  b.submitResult({ job_id: j2.job_id, content: 'b' });
+  await Promise.all([rA.promise, rB.promise]);
+  // Both Tasks now wait at the same time; each wakes for its own conversation only.
+  const t0 = Date.now();
+  const w1 = b.nextJob('W1', 5);
+  const w2 = b.nextJob('W2', 5);
+  await new Promise((res) => setTimeout(res, 50));
+  const rB2 = b.submitRequest({
+    messages: [sys, { role: 'user', content: 'B' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'B2' }],
+    tools,
+    sessionId: 'ses_B',
+  });
+  const rA2 = b.submitRequest({
+    messages: [sys, { role: 'user', content: 'A' }, { role: 'assistant', content: 'a' }, { role: 'user', content: 'A2' }],
+    tools,
+    sessionId: 'ses_A',
+  });
+  const [k1, k2] = await Promise.all([w1, w2]);
+  assert.ok(Date.now() - t0 < 2_000, 'both woke right away');
+  assert.equal(k1.job_id, rA2.jobId);
+  assert.equal(k2.job_id, rB2.jobId);
+  assert.equal(k1.mode, 'delta');
+  assert.equal(k2.mode, 'delta');
+  b.submitResult({ job_id: k1.job_id, content: 'a2' });
+  b.submitResult({ job_id: k2.job_id, content: 'b2' });
+  await Promise.all([rA2.promise, rB2.promise]);
+});
+
+test('a second next_job for the same Tasks (a dropped call plus its retry) still wakes right away', async () => {
+  const b = mk({ maxWaitS: 5 });
+  await turn(b, 'W1', [sys, { role: 'user', content: 'A' }], 'a');
+  const t0 = Date.now();
+  const dropped = b.nextJob('W1', 5);
+  const retry = b.nextJob('W1', 5);
+  await new Promise((res) => setTimeout(res, 50));
+  const r = b.submitRequest({
+    messages: [sys, { role: 'user', content: 'A' }, { role: 'assistant', content: 'a' }, { role: 'user', content: 'A2' }],
+    tools,
+  });
+  const [x, y] = await Promise.all([dropped, retry]);
+  assert.ok(Date.now() - t0 < 2_000, 'neither waited for its deadline');
+  assert.equal(x.job_id, r.jobId);
+  assert.equal(y.job_id, r.jobId);
+  b.submitResult({ job_id: y.job_id, content: 'a2' });
+  await r.promise;
 });

@@ -11,6 +11,7 @@ export const DEFAULTS = {
   idleStopMs: 0, // tell a worker to stop after this much quiet (0: never; a stopped Tasks does not wake up by itself)
   chunkChars: 32 * 1024, // split job payloads larger than this
   reuseIdle: false, // reuse live idle workers for new conversations instead of minting new Tasks
+  reuseQuietMs: 15 * 60_000, // ...but only a worker whose conversations have been quiet this long
   toolWaitStopMs: 0, // tell the Tasks to stop when OpenCode runs one tool step for this long (0: never)
   subWaitS: 120, // longest next_job long-poll for a sub-agent worker
   subDoneWaitMs: 5_000, // a sub-agent whose conversation has ended is told to stop after this
@@ -41,7 +42,7 @@ export class Broker {
     // polls with this id itself, so the sub-agent's conversation never goes through the parent's context.
     this.subWorkers = new Map(); // id -> {id, parentWorkerId, laneId, state: pending|notified|active|done, notifiedAt}
     this.cfg.mintWorker ??= () => randomUUID();
-    this.waiters = new Map(); // workerId -> () => void
+    this.waiters = new Map(); // workerId -> Set of () => void (one per open next_job call)
     this.log = opts.log ?? (() => {});
     this.onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : () => {};
     this.tools = toolNames(opts.deviceName ?? '');
@@ -216,15 +217,19 @@ export class Broker {
       const left = deadline - this.now();
       if (left <= 0) break;
       await new Promise((res) => {
-        const t = setTimeout(done, left);
-
-        function done() {
+        // A call the caller already gave up on may still be waiting here; each call keeps its own waiter.
+        let set = this.waiters.get(w.id);
+        if (!set) this.waiters.set(w.id, (set = new Set()));
+        let t;
+        const done = () => {
           clearTimeout(t);
+          set.delete(done);
+          if (set.size === 0 && this.waiters.get(w.id) === set) this.waiters.delete(w.id);
           res();
-        }
-        this.waiters.set(w.id, done);
+        };
+        set.add(done);
+        t = setTimeout(done, left);
       });
-      this.waiters.delete(w.id);
       this.#touchWorker(w.id);
     }
     const quiet = this.now() - w.lastJobAt;
@@ -458,6 +463,10 @@ export class Broker {
       if (lane.busy) return true;
       if (lane.awaitingTools && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
       if (lane.parentLaneId && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
+      // A conversation that was active a short while ago may come back any moment (often from
+      // another OpenCode window running at the same time). Taking its Tasks would make the two
+      // conversations push each other out with a full resend at every switch.
+      if (this.now() - lane.lastActive < this.cfg.reuseQuietMs) return true;
     }
     return false;
   }
@@ -603,7 +612,7 @@ export class Broker {
     }
     this.#assign(job, job.workerId);
     const sw = this.subWorkers.get(job.workerId);
-    if (sw) this.waiters.get(sw.parentWorkerId)?.(); // the parent may need to start the sub-agent
+    if (sw) this.#wake(sw.parentWorkerId); // the parent may need to start the sub-agent
     if (minted) {
       this.#emit('worker_minted', { worker_id: job.workerId, lane_id: job.laneId, job_id: job.id });
     }
@@ -626,8 +635,11 @@ export class Broker {
       lane.workerId = workerId;
       if (w && !lane.parentLaneId) w.laneId = lane.id;
     }
-    const wake = this.waiters.get(workerId);
-    if (wake) wake();
+    this.#wake(workerId);
+  }
+
+  #wake(workerId) {
+    for (const done of [...(this.waiters.get(workerId) ?? [])]) done();
   }
 
   #jobFor(workerId) {

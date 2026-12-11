@@ -27,7 +27,8 @@ Gemini 側の Tasks が `next_job`（またはデバイス名付き `next_job_<d
   - 待機中の応答は `{"status":"idle","conversation":...}` だけの短いものにし、開始プロンプトで「idle ならすぐ次を呼ぶ、間に何もしない」と指示しています。`conversation` は `opencode_running_tools` / `waiting_for_user` / `none`。
   - `BRIDGE_TOOL_WAIT_STOP_S`・`BRIDGE_IDLE_STOP_S` を設定したときだけ `stop` を返します。止まった Tasks や応答しなくなった Tasks の会話に次のリクエストが来ると、OpenCode の返答の先頭に、その Tasks に送る再開の 1 行を表示します（TUI プラグインはコピーとトーストも行います）。
   - 開始プロンプトでは、長いコマンドをバックグラウンドで動かしてログに書き、コマンド・PID・ログの場所を `.gtb/long-jobs.md` に残し、ログの末尾だけを読むよう指示しています（Desktop Commander の `start_process` / `read_process_output` の考え方を参考にしました）。
-- **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。すでに待機中の生きた Tasks があれば、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。
+- **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。待機中の生きた Tasks があり、その Tasks の会話が `BRIDGE_REUSE_QUIET_S`（既定 900 秒）以上動いていなければ、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。直近に動いた会話の Tasks は使わないので、同時に開いた別の会話と取り合いになりません。
+- **並列実行**: 1 つのブリッジで複数の会話を同時に回せます。OpenCode の会話（セッション）1 つにつき Tasks が 1 つ付き、ジョブ・待機・差分はそれぞれ別に進みます。同じ Tasks から `next_job` が重なって届いても（切れた呼び出しと再試行など）、どちらもすぐ起きます。
 - **複数台対応（デバイス名付き MCP ツール名）**: 既定でホスト名から `next_job_<device>` / `get_job_chunk_<device>` / `submit_result_<device>` を自動生成し、複数台の PC を同じ Gemini アカウントに繋いでもツール名が競合しません（`BRIDGE_DEVICE_NAME` で上書き、空文字でサフィックス無効化）。
 - **OpenCode 画面内の UUID・状態表示**:
   - 新規 Tasks 待機時に、開始プロンプト全文を OpenCode の返答の先頭に `--- gemini-task-bridge: start prompt ---` から `--- gemini-task-bridge: end ---` までのブロックで表示します（プラグイン不要）。このブロックは次のリクエストでブリッジが取り除くので、Gemini には送られず、差分送信も崩れません。`reasoning_content` は OpenCode の TUI で既定では表示されない（`thinking_mode` の既定が hide）ため使っていません。
@@ -59,6 +60,7 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
 | `BRIDGE_MCP_PORT` | `8030` | MCP のポート |
 | `BRIDGE_DEVICE_NAME` | `os.hostname()`（正規化済み） | MCP ツール名のサフィックス（例: `next_job_takebook`）。`""` を明示するとサフィックスなし |
 | `BRIDGE_REUSE_IDLE` | `1`（有効） | `0` にすると新しい会話ごとに必ず新規 Tasks を発行 |
+| `BRIDGE_REUSE_QUIET_S` | `900` | 再利用してよい Tasks の条件。その Tasks の会話がこの秒数以上動いていないこと |
 | `BRIDGE_MENTION` | （なし） | 開始プロンプト先頭に付与するメンション（例: `@Task Bridge(takebook)`） |
 | `BRIDGE_MAX_WAIT_S` | `240` | `next_job` のロングポーリング上限秒数（接続が先に切られたら自動で下げる） |
 | `BRIDGE_JOB_TIMEOUT_S` | `900` | 1 件の返答を待つ上限秒数 |
@@ -99,6 +101,14 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
 ```
 
 OpenCode の `chunkTimeout`（既定 300 秒）はブリッジが 15 秒ごとに送るキープアライブで延長されるので、Gemini の長いターンでも切れません（OpenCode 1.19.6 で確認）。
+
+### 複数のタスクを並列で回す
+
+1. ブリッジは 1 つのまま、OpenCode の会話を並列にしたい数だけ開きます（ターミナルを分けるか、TUI で新しいセッションを作る）。
+2. 新しい会話の最初の返答に開始プロンプトが出るので、会話ごとに Gemini で新しい Tasks を開いて貼ります。クリップボードは最後に出たものだけが入るので、同時に開いたときは各会話の返答からコピーしてください。
+3. 以後、各会話はそれぞれの Tasks とだけやり取りします。Gemini 側で同時に動かせる Tasks は 15 個までです（Gemini ヘルプ）。
+
+常に会話ごとに新しい Tasks にしたいときは `BRIDGE_REUSE_IDLE=0` にします。
 
 ### Windows で使うとき
 

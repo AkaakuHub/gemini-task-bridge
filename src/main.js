@@ -34,6 +34,7 @@ let lastMintedWorkerId = null;
 const broker = new Broker({
   isKnownWorker: (id) => registry.has(id),
   reuseIdle,
+  reuseQuietMs: num(env.BRIDGE_REUSE_QUIET_S, 900) * 1000,
   deviceName,
   // Issue a worker_id and show the start prompt when a new Tasks is needed.
   mintWorker: () => {
