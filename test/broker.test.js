@@ -247,3 +247,53 @@ test('if OpenCode gives up before the prompt is pasted, the retry gets a new id'
   b.submitResult({ job_id: j.job_id, content: 'a' });
   await r2.promise;
 });
+
+test('reuseIdle=true reuses a live idle worker without minting and sends mode=full', async () => {
+  let t = 1_000;
+  const events = [];
+  const b = mk({
+    reuseIdle: true,
+    now: () => t,
+    workerStaleMs: 60_000,
+    onEvent: (type, data) => events.push({ type, ...data }),
+  });
+
+  await turn(b, 'W1', [sys, { role: 'user', content: 'A' }], 'a');
+  const waiting = b.nextJob('W1', 1);
+
+  t += 500;
+  const rB = b.submitRequest({ messages: [sys, { role: 'user', content: 'B' }], tools });
+  const jB = await waiting;
+  assert.equal(jB.mode, 'full');
+  assert.deepEqual(b.state().waiting_for_new_tasks, []);
+  assert.equal(events.filter((e) => e.type === 'worker_minted').length, 1);
+  b.submitResult({ job_id: jB.job_id, content: 'b' });
+  await rB.promise;
+  assert.equal(b.state().lanes.length, 1);
+});
+
+test('reuseIdle=true skips stale workers and mints a fresh one', async () => {
+  let t = 1_000;
+  const b = mk({ reuseIdle: true, now: () => t, workerStaleMs: 5_000 });
+  await turn(b, 'W1', [sys, { role: 'user', content: 'A' }], 'a');
+  t += 6_000;
+  const rB = b.submitRequest({ messages: [sys, { role: 'user', content: 'B' }], tools });
+  assert.deepEqual(b.state().waiting_for_new_tasks, ['W2']);
+  const jB = await b.nextJob('W2', 1);
+  b.submitResult({ job_id: jB.job_id, content: 'b' });
+  await rB.promise;
+});
+
+test('onEvent emits lifecycle events in order', async () => {
+  const events = [];
+  const b = mk({ onEvent: (type, data) => events.push({ type, ...data }) });
+  const r = b.submitRequest({ messages: [sys, { role: 'user', content: 'hi' }], tools });
+  const j = await b.nextJob('W1', 1);
+  b.submitResult({ job_id: j.job_id, content: 'hello' });
+  await r.promise;
+  b.release('W1');
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['worker_minted', 'job_queued', 'worker_joined', 'job_done', 'worker_released'],
+  );
+});

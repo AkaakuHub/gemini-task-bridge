@@ -26,6 +26,10 @@ function sendJson(res, status, obj) {
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
 }
 
+function writeSse(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
 function toOpenAiToolCalls(calls) {
   return calls.map((c, index) => ({
     index,
@@ -35,7 +39,38 @@ function toOpenAiToolCalls(calls) {
   }));
 }
 
-export function startOpenAiHttp(broker, { host = '127.0.0.1', port = 8790, keepaliveMs = 15_000, log = () => {} } = {}) {
+export function startOpenAiHttp(
+  broker,
+  { host = '127.0.0.1', port = 8790, keepaliveMs = 15_000, log = () => {}, events = null, getPrompt = null, getLastMinted = () => null } = {},
+) {
+  function resolveLatestWorkerId() {
+    const st = broker.state();
+    if (st.waiting_for_new_tasks.length > 0) return st.waiting_for_new_tasks.at(-1);
+    const live = st.workers.filter((w) => !w.stale).sort((a, b) => a.last_seen_s_ago - b.last_seen_s_ago);
+    return live[0]?.id ?? getLastMinted() ?? null;
+  }
+
+  function buildSnapshot() {
+    const st = broker.state();
+    const laneById = new Map(st.lanes.map((l) => [l.id, l]));
+    const latestId = resolveLatestWorkerId();
+    return {
+      ...st,
+      waiting: st.waiting_for_new_tasks.map((id) => ({
+        worker_id: id,
+        prompt: getPrompt ? getPrompt(id) : '',
+      })),
+      active: st.workers
+        .filter((w) => !w.stale)
+        .map((w) => ({
+          worker_id: w.id,
+          busy: Boolean((w.lane && laneById.get(w.lane)?.busy) || w.waiting_jobs > 0),
+        })),
+      latest_worker_id: latestId,
+      latest_prompt: latestId && getPrompt ? getPrompt(latestId) : null,
+    };
+  }
+
   const srv = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://local');
     try {
@@ -52,6 +87,46 @@ export function startOpenAiHttp(broker, { host = '127.0.0.1', port = 8790, keepa
       }
       if (req.method === 'GET' && url.pathname === '/admin/state') {
         sendJson(res, 200, broker.state());
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/admin/prompt') {
+        const requested = url.searchParams.get('worker')?.trim();
+        const workerId = requested || resolveLatestWorkerId();
+        if (!workerId || !getPrompt) {
+          sendJson(res, 404, { error: 'no_active_worker' });
+          return;
+        }
+        sendJson(res, 200, { worker_id: workerId, prompt: getPrompt(workerId) });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/admin/events') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        res.flushHeaders?.();
+        writeSse(res, 'state', buildSnapshot());
+
+        const onBrokerEvent = (type, payload) => {
+          const out = type === 'worker_minted' && getPrompt ? { ...payload, prompt: getPrompt(payload.worker_id) } : payload;
+          writeSse(res, type, out);
+        };
+        events?.on('event', onBrokerEvent);
+
+        const ka = setInterval(() => res.write(': keepalive\n\n'), keepaliveMs);
+        ka.unref?.();
+
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          clearInterval(ka);
+          events?.off('event', onBrokerEvent);
+        };
+        req.on('close', cleanup);
+        res.on('error', cleanup);
         return;
       }
       if (req.method === 'POST' && (url.pathname === '/v1/chat/completions' || url.pathname === '/chat/completions')) {
@@ -77,9 +152,9 @@ export function startOpenAiHttp(broker, { host = '127.0.0.1', port = 8790, keepa
     }
     const mid = modelId(reqBody.model);
     const mode = mid.includes('swarm') ? 'swarm' : 'task';
-    const { promise, cancel } =
+    const { promise, cancel, workerId, waitingForNewTasks } =
       mid === 'title'
-        ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {} }
+        ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {}, workerId: null, waitingForNewTasks: false }
         : broker.submitRequest({ swarm: mode === 'swarm', messages: reqBody.messages, tools: reqBody.tools });
     const id = 'chatcmpl-' + randomUUID().slice(0, 12);
     const created = Math.floor(Date.now() / 1000);
@@ -103,6 +178,12 @@ export function startOpenAiHttp(broker, { host = '127.0.0.1', port = 8790, keepa
             JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] }) +
             '\n\n',
         );
+      if (waitingForNewTasks && workerId) {
+        chunk({
+          role: 'assistant',
+          reasoning_content: `Gemini Tasks 待機中 — worker_id: ${workerId}\n（開始プロンプトをクリップボードにコピーしました。新しい Tasks に貼り付けてください）\n`,
+        });
+      }
       try {
         const r = await promise;
         chunk({ role: 'assistant', content: r.content || '' });

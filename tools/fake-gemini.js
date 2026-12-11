@@ -22,6 +22,16 @@ const waitS = Number(process.env.FAKE_WAIT_S ?? 20);
 const client = new Client({ name: 'fake-gemini', version: '0.1.0' });
 await client.connect(new StreamableHTTPClientTransport(url));
 
+const listed = (await client.listTools()).tools ?? [];
+const findTool = (base) => {
+  const hit = listed.find((t) => t.name === base || t.name.startsWith(`${base}_`));
+  if (!hit) throw new Error(`MCP tool "${base}*" not found in: ${listed.map((t) => t.name).join(', ')}`);
+  return hit.name;
+};
+const toolNextJob = findTool('next_job');
+const toolGetChunk = findTool('get_job_chunk');
+const toolSubmitResult = findTool('submit_result');
+
 const transcript = []; // what this "Tasks session" has seen, like Gemini's own context
 
 async function call(name, args) {
@@ -34,7 +44,7 @@ async function call(name, args) {
 async function readJob(first) {
   if (first.parts === undefined) return first;
   let json = first.payload_json_part;
-  for (let p = 1; p < first.parts; p++) json += (await call('get_job_chunk', { job_id: first.job_id, part: p })).payload_json_part;
+  for (let p = 1; p < first.parts; p++) json += (await call(toolGetChunk, { job_id: first.job_id, part: p })).payload_json_part;
   return { ...JSON.parse(json), job_id: first.job_id, request_mode: first.request_mode };
 }
 
@@ -57,9 +67,9 @@ function decide(job) {
   return { content: `fake-gemini (${workerId}) reply #${transcript.filter((m) => m.role === 'user').length}` };
 }
 
-console.log(`[${workerId}] polling ${url}`);
+console.log(`[${workerId}] polling ${url} (${toolNextJob})`);
 for (;;) {
-  const r = await call('next_job', { worker_id: workerId, wait_s: waitS });
+  const r = await call(toolNextJob, { worker_id: workerId, wait_s: waitS });
   if (r.status === 'stop') {
     console.log(`[${workerId}] stop: ${r.reason}`);
     break;
@@ -71,9 +81,9 @@ for (;;) {
   const job = await readJob(r);
   const size = JSON.stringify(job).length;
   const n = job.mode === 'full' ? job.messages.length : job.messages_delta.length;
-  console.log(`[${workerId}] ${job.job_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? " use_swarm" : ""} messages=${n} chars=${size}`);
+  console.log(`[${workerId}] ${job.job_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? ' use_swarm' : ''} messages=${n} chars=${size}`);
   const reply = decide(job);
-  const sub = await call('submit_result', { job_id: job.job_id, ...reply });
+  const sub = await call(toolSubmitResult, { job_id: job.job_id, ...reply });
   console.log(`[${workerId}] submitted ${job.job_id} ${JSON.stringify(sub)}`);
 }
 await client.close();

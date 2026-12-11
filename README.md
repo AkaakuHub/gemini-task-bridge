@@ -1,6 +1,6 @@
 # gemini-task-bridge
 
-OpenCode から Gemini の Tasks を使うための中継です。ブラウザ操作はしません。
+OpenCode から Gemini の Tasks をモデルとして使うためのローカルブリッジです。ブラウザ自動操作や非公開 API は使わず、公式のカスタムアプリ（MCP）＋ OAuth 承認だけで動作します。
 
 ```
 OpenCode ──OpenAI互換API──▶ ブリッジ(127.0.0.1:8790)
@@ -8,49 +8,53 @@ OpenCode ──OpenAI互換API──▶ ブリッジ(127.0.0.1:8790)
 Tasks in Gemini ──カスタムアプリ(MCP)──▶ OAuthプロキシ＋Tailscale Funnel ──▶ ブリッジ(127.0.0.1:8030/mcp)
 ```
 
-Tasks を手で開始し、`next_job` で仕事を受け取り、`submit_result` で返答を返します。OpenCode が出したツール呼び出し（bash など）は、OpenCode が自分の権限設定のもとで手元の PC で実行します。
+Gemini 側の Tasks が `next_job`（またはデバイス名付き `next_job_<device>`）でジョブを受け取り、`submit_result` で返答やツール呼び出しを返します。ツール呼び出し（bash やファイル編集など）は OpenCode が手元の PC で自身の権限設定に従って実行します。
 
-## 会話とTasksの対応
+## 主な機能
 
-OpenCode のセッション（会話）と Tasks は常に1対1です。1つの会話はずっと同じ Tasks に結びつけ、送るのは毎回差分だけです。
-
-- **巻き戻し・編集・手動の圧縮**: 同じ Tasks に会話全体を送り直します（`mode: full`）。
-- **新しい会話が来たとき**: OpenCode から新しいセッションのリクエストが来た時点で、ブリッジが worker_id（UUID）を発行し、その ID を埋め込んだ開始プロンプトをブリッジのコンソールに出してクリップボードにも入れます。新しい Tasks を開いて貼れば、待っていたリクエストがその Tasks に届きます。空いている Tasks を使い回すことはしません。
-- **貼る前に OpenCode が諦めたとき**: その ID は捨て、やり直しのリクエストには新しい ID と開始プロンプトを出します。
-- **worker_id**: ブリッジが発行した UUID だけを受け付けます。それ以外の ID で `next_job` を呼ぶとエラーになるので、サブエージェントや書き間違いが別の worker になることはありません。発行した ID は `~/.config/gemini-task-bridge/workers.json`（`BRIDGE_STATE_DIR` で変更可）に残るので、ブリッジを再起動しても開いている Tasks はそのまま使えます。
-- **Tasks が止まったとき**: 会話の割り当ては残ります。同じ Tasks で再開すれば、差分のまま続きます。
-- **割り当てを外したいとき**: `curl -X POST '127.0.0.1:8790/admin/release?worker=<worker_id>'`（worker_id は `/admin/state` で見られます）。その会話の次のリクエストは、新しい ID の Tasks に全文で送ります。
-
-## モデル名
-
-- **task**（`gemini-bridge/task`）: 普通に使う。
-- **swarm**（`gemini-bridge/swarm`）: 送り先は task と同じ Tasks で、差分送信も同じ。ジョブに `use_swarm: true` が付き、その回は Tasks 自身の swarm を使うよう開始プロンプトで頼みます（Tasks の swarm はプロンプトで頼むと使われる、とaremaに確認済み）。ブリッジ側で Tasks を増やすことはしません。
-- **title**（`gemini-bridge/title`）: OpenCode のセッション名づけ用。Gemini を呼ばず、最後のユーザー発言の先頭50字を返します。`small_model` に指定してください（指定しないと、名づけだけで Tasks を1本使ってしまいます）。
+- **OpenAI 互換 API (`127.0.0.1:8790/v1`)**: `task` / `swarm` / `title` の 3 モデルを提供。`title` はローカルで即答するため Tasks を消費しません。
+- **差分送信 (`mode: delta`)**: 同じ OpenCode 会話は同じ Tasks に割り当て、毎回差分だけを送ります（巻き戻し・編集・手動圧縮時は `mode: full` で再送）。
+- **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。すでに待機中の生きた Tasks があれば、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。
+- **複数台対応（デバイス名付き MCP ツール名）**: 既定でホスト名から `next_job_<device>` / `get_job_chunk_<device>` / `submit_result_<device>` を自動生成し、複数台の PC を同じ Gemini アカウントに繋いでもツール名が競合しません（`BRIDGE_DEVICE_NAME` で上書き、空文字でサフィックス無効化）。
+- **OpenCode 画面内の UUID・状態表示**:
+  - 新規 Tasks 待機時に `reasoning_content` ストリームで `worker_id` を即表示（プラグイン不要）
+  - 同梱の OpenCode V2 TUI プラグイン（`opencode-plugin/`）を入れると、フッター常時ステータス表示・トースト通知・クリップボード自動コピー・`/bridge` / `/bridge-release` コマンドが使えます
+- **WSL クリップボード対応**: WSL 環境を自動検出し、`powershell.exe`（UTF-8 `Set-Clipboard`）経由で文字化けなく Windows クリップボードへコピーします。
+- **Swarm 階層型＋敵対的レビュープロトコル**: `gemini-bridge/swarm` 利用時、軽い参照ターンは低レイテンシで即応答し、設計・実装・最終確認ターンでは実装担当と敵対的レビュアーの並列サブエージェントを起動するよう開始プロンプトに組み込んでいます。
 
 ## 起動
 
-```
+```bash
 npm install
-npm run up         # ブリッジ＋OAuthプロキシ＋Funnel をまとめて起動（下の「Gemini 側」）
-npm start          # ブリッジだけ。OpenAI互換 127.0.0.1:8790、MCP 127.0.0.1:8030/mcp
+npm run up         # ブリッジ＋OAuthプロキシ＋Tailscale Funnel をまとめて起動
+npm start          # ブリッジ単体（OpenAI互換 127.0.0.1:8790、MCP 127.0.0.1:8030/mcp）
 npm test           # 単体テスト
-npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認。発行された ID を自分で拾う）
+npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
 ```
 
-状態は `curl 127.0.0.1:8790/admin/state` で見られます。
+管理エンドポイント:
+- `GET http://127.0.0.1:8790/admin/state` — 現在のワーカー・レーン状態
+- `GET http://127.0.0.1:8790/admin/events` — SSE リアルタイムイベント配信（TUI プラグイン用）
+- `GET http://127.0.0.1:8790/admin/prompt?worker=<worker_id>` — 開始プロンプト取得
+- `POST http://127.0.0.1:8790/admin/release?worker=<worker_id>` — ワーカーの会話割り当てを解除
 
 ### 環境変数
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| BRIDGE_API_PORT | 8790 | OpenAI互換APIのポート |
-| BRIDGE_MCP_PORT | 8030 | MCPのポート |
-| BRIDGE_MAX_WAIT_S | 50 | `next_job` が仕事を待つ最大秒数 |
-| BRIDGE_JOB_TIMEOUT_S | 900 | 1件の返答を待つ上限 |
-| BRIDGE_WORKER_STALE_S | 180 | これだけ来ない Tasks は `/admin/state` で stale と表示 |
-| BRIDGE_IDLE_STOP_S | 1800 | 仕事がない Tasks に stop を返すまで |
-| BRIDGE_CHUNK_CHARS | 32768 | これを超える仕事は分割して渡す |
-| BRIDGE_STATE_DIR | ~/.config/gemini-task-bridge | 発行した worker_id の保存先 |
+| `BRIDGE_API_PORT` | `8790` | OpenAI 互換 API のポート |
+| `BRIDGE_MCP_PORT` | `8030` | MCP のポート |
+| `BRIDGE_DEVICE_NAME` | `os.hostname()`（正規化済み） | MCP ツール名のサフィックス（例: `next_job_takebook`）。`""` を明示するとサフィックスなし |
+| `BRIDGE_REUSE_IDLE` | `1`（有効） | `0` にすると新しい会話ごとに必ず新規 Tasks を発行 |
+| `BRIDGE_MENTION` | （なし） | 開始プロンプト先頭に付与するメンション（例: `@Task Bridge(takebook)`） |
+| `BRIDGE_MAX_WAIT_S` | `50` | `next_job` のロングポーリング上限秒数 |
+| `BRIDGE_JOB_TIMEOUT_S` | `900` | 1 件の返答を待つ上限秒数 |
+| `BRIDGE_WORKER_STALE_S` | `180` | この秒数ポーリングがないワーカーを stale 扱い |
+| `BRIDGE_IDLE_STOP_S` | `1800` | 仕事がないワーカーに `stop` を返すまでの秒数 |
+| `BRIDGE_CHUNK_CHARS` | `32768` | この文字数を超えるジョブはチャンク分割 |
+| `BRIDGE_STATE_DIR` | `~/.config/gemini-task-bridge` | 発行済み `worker_id`（`workers.json`）の保存先 |
+
+> **ノート PC / macOS でのヒント**: ネットワーク切替で `os.hostname()` が変わると Gemini 側の MCP ツールキャッシュとずれるため、固定名にしたい場合は `BRIDGE_DEVICE_NAME=my_mac` のように明示指定してください。ツール名を変えたあとは Gemini のカスタムアプリ設定から再同期してください。
 
 ## OpenCode の設定
 
@@ -72,87 +76,51 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認。�
       }
     }
   },
-  "model": "gemini-bridge/task",
+  "model": "gemini-bridge/swarm",
   "small_model": "gemini-bridge/title"
 }
 ```
 
-`compaction.auto: false` で自動圧縮を止めます（手動の圧縮は使えます。圧縮すると会話が変わるので、次は全体の送り直しになります）。
+### OpenCode V2 TUI プラグイン（任意）
 
-クラウドなどで models.opencode.ai に届かない環境では、`OPENCODE_DISABLE_MODELS_FETCH=true` を付けないと OpenCode が止まります（普通のPCでは不要）。
+`opencode-plugin/` を `~/.config/opencode/plugins/gemini-task-bridge-tui/` に配置し、`~/.config/opencode/cli.json` の `plugins` に追加すると、OpenCode のフッター状態表示・トースト通知・`/bridge`・`/bridge-release` が有効になります。
+
+```json
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "plugins": [
+    "file:///path/to/.config/opencode/plugins/gemini-task-bridge-tui/src/tui.tsx"
+  ]
+}
+```
+
+接続先 URL を変えたい場合は環境変数 `GEMINI_BRIDGE_URL` で上書きできます（既定 `http://127.0.0.1:8790`）。
 
 ## Gemini 側（カスタムアプリ）
 
-`npm run up` 1回で、次の3つをまとめて起動します。
+`npm run up` 1 回で以下をまとめて起動します:
 
-1. ブリッジ本体（OpenAI互換 8790、MCP 8030）
-2. OAuthプロキシの2つ目（127.0.0.1:8021 → 8030/mcp）。kuraneko1/gemini-desktop-commander-mcp の `proxy/server.py`（MIT）を `vendor/mcp-auth-proxy/` に同梱しています。設定は既存の Desktop Commander 用とは別の `~/.config/gemini-task-bridge-proxy` に置きます。
-3. Tailscale Funnel の `https://<マシン名>.<tailnet名>.ts.net:8443`（443 は Desktop Commander が使っているので触りません）
+1. ブリッジ本体（OpenAI 互換 `8790`、MCP `8030`）
+2. OAuth プロキシ（`127.0.0.1:8021` → `8030/mcp`）。`vendor/mcp-auth-proxy/` に kuraneko1/gemini-desktop-commander-mcp の `proxy/server.py`（MIT）を同梱しています。設定は `~/.config/gemini-task-bridge-proxy` に保存されます。
+3. Tailscale Funnel の `https://<マシン名>.<tailnet名>.ts.net:8443`
 
-```
-npm install
-npm run up
-```
+表示された URL と `owner_code` を Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録してください。プロキシ設定ディレクトリを残す限り、2 回目以降の `npm run up` で再登録は不要です。
 
-最後に貼るURLと owner_code が表示されます。
-
-```
- Gemini の 設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ
- に、このURLを貼ってください:
-
-   https://<マシン名>.<tailnet名>.ts.net:8443/mcp
-
- 承認画面で入れる owner_code:
-   （自動生成された文字列）
-```
-
-カスタムアプリへの追加だけは Gemini の画面での操作なので、表示されたURLを貼り、承認画面で owner_code を入れてください。プロキシの設定ディレクトリを消さない限り、2回目以降の `npm run up` でもURLと owner_code は変わらないので、Gemini 側の登録はやり直さなくて済みます。
-
-- Ctrl+C でブリッジとプロキシを止め、8443 の Funnel も閉じます。Funnel を開いたままにしたいときは `BRIDGE_KEEP_FUNNEL=1`。閉じるだけなら `npm run down`。
-- 8443 がすでに別のものに向いていると、起動前に止まります。`BRIDGE_FUNNEL_PORT=10000` で変えられます（Funnel が使えるのは 443・8443・10000 だけ）。
-- Gemini が 8443 のような443以外のポートのURLを受け付けるかは未確認です。受け付けなかったら教えてください。
-- Python 3.9 以上と Tailscale（ログイン済み、MagicDNS と HTTPS 証明書が有効）が要ります。Funnel を初めて使うときは、有効化のリンクが表示されるので開いてから `npm run up` をやり直してください。
-- インストール済みの別の `server.py` を使いたいときは `BRIDGE_PROXY_SCRIPT` にパスを入れてください。
+- Ctrl+C でブリッジとプロキシを止め、Funnel ポートも閉じます（閉じたくないときは `BRIDGE_KEEP_FUNNEL=1`、閉じるだけなら `npm run down`）。
+- 8443 が使用中の場合は `BRIDGE_FUNNEL_PORT=10000` で変更できます（Tailscale Funnel は 443・8443・10000 に対応）。
+- Python 3.9 以上と、ログイン済みで MagicDNS・HTTPS 証明書が有効な Tailscale が必要です。
 
 | 変数 | 既定 | 意味 |
 |---|---|---|
-| BRIDGE_FUNNEL_PORT | 8443 | Funnel で公開するポート |
-| BRIDGE_PROXY_PORT | 8021 | OAuthプロキシのローカルポート |
-| BRIDGE_PROXY_CONF | ~/.config/gemini-task-bridge-proxy | プロキシの設定ディレクトリ（owner_code など） |
-| BRIDGE_KEEP_FUNNEL | （なし） | 1 にすると終了時に Funnel を閉じない |
-| TAILSCALE | tailscale | tailscale コマンドのパス |
-
-## Tasks の開始プロンプト
-
-手で書く必要はありません。OpenCode で新しいセッションを始めるたびに、ブリッジのコンソールにこう出て、プロンプトはクリップボードにも入ります。
-
-```
-================ 新しい Tasks に貼る開始プロンプト ================
-OpenCode で新しい会話が始まりました。新しい Tasks を開いてこれを貼ってください。
-You are a worker for my local coding agent (OpenCode), connected through the custom app "task-bridge".
-Your worker_id is 3f2c…（UUID）.
-…
-====================================================================
-```
-
-Tasks を開いて貼るまで、OpenCode 側のリクエストはそのまま待ちます（上限は `BRIDGE_JOB_TIMEOUT_S`）。同じセッションの2回目以降はその Tasks に差分で届くので、プロンプトは出ません。セッション名の生成（`title` モデル）はブリッジが自分で返すので、これも Tasks を使いません。
-
-プロンプトの文面は `src/prompt.js` にあります。OpenCode の応答の中には出しません（会話の履歴に混ざると差分がずれるため）。
-
-## PCで測ってほしいこと
-
-1. **呼び出しの待ち上限**: `BRIDGE_MAX_WAIT_S` を 30 → 60 → 110 と変えて起動し、Tasks で `next_job` が仕事なしで返るまで待たせる。エラーにならず `idle` が返った最大値を教えてください。
-2. **1回で渡せる量**: `BRIDGE_CHUNK_CHARS` を 32768 → 65536 → 131072 と変え、OpenCode で大きめのファイルを読ませる。Tasks が分割せずに受け取れた最大値を教えてください。
-3. **Tasks がどこまで続くか**: `npm run fake` は使わず、Tasks 1本で OpenCode に普通に作業させ、ループが止まるまでの時間かジョブ数を教えてください。止まったときの Tasks の表示もあれば。
-4. **確認の頻度**: `next_job` と `submit_result` のたびに Gemini が実行の確認を求めるかどうか。
-5. **swarm**: モデルを `gemini-bridge/swarm` にして大きめの作業を頼み、次の3つを見てください。
-   - Tasks が swarm を使ったか（作業パネルにサブエージェントが出るか）。
-   - サブエージェントが task-bridge のツールを呼んだか。ブリッジのログにはツール呼び出しごとに `tool_call` の行（ツール名、worker_id、job_id）が出るので、発行されていない worker_id での `next_job`（`unknown_worker` エラーになる） や、同じ job_id への2回目の `submit_result` があればサブエージェントが呼んだと分かります。
-   - swarm の途中経過がどこに残るか（Tasks のスレッド、作業パネル、Gemini のアクティビティなど）。
+| `BRIDGE_FUNNEL_PORT` | `8443` | Funnel で公開するポート |
+| `BRIDGE_PROXY_PORT` | `8021` | OAuth プロキシのローカルポート |
+| `BRIDGE_PROXY_CONF` | `~/.config/gemini-task-bridge-proxy` | プロキシの設定ディレクトリ（`owner_code` など） |
+| `BRIDGE_KEEP_FUNNEL` | （なし） | `1` にすると終了時に Funnel を閉じない |
+| `BRIDGE_PROXY_SCRIPT` | （同梱） | 外部の `server.py` を使う場合のパス |
+| `TAILSCALE` | `tailscale` | `tailscale` コマンドのパス |
 
 ## ライセンス
 
-`vendor/mcp-auth-proxy/` は kuraneko1/gemini-desktop-commander-mcp（commit 5209451, 2026-12-10）の `proxy/server.py` で、MIT License（同じフォルダの LICENSE）です。
+MIT（[LICENSE](LICENSE)）
 
-
-MIT
+`vendor/mcp-auth-proxy/` は kuraneko1/gemini-desktop-commander-mcp（commit `5209451`, 2026-12-10）の `proxy/server.py`（MIT License、同ディレクトリに `LICENSE` 同梱）を使用しています。

@@ -1,7 +1,8 @@
-// Links OpenCode conversations (lanes) to Tasks in Gemini sessions (workers), one to one.
-// Every new conversation gets a new worker id; cfg.mintWorker shows the user its start prompt.
+// Links OpenCode conversations (lanes) to Tasks in Gemini sessions (workers).
+// By default each new conversation gets a new worker id; set reuseIdle: true to reuse live idle workers.
 import { randomUUID, randomBytes } from 'node:crypto';
 import { chainHashes, sha256, stableStringify, splitSystem } from './hash.js';
+import { toolNames } from './tools.js';
 
 export const DEFAULTS = {
   maxWaitS: 50, // longest next_job long-poll
@@ -9,6 +10,7 @@ export const DEFAULTS = {
   workerStaleMs: 3 * 60 * 1000, // no next_job for this long = worker gone
   idleStopMs: 30 * 60 * 1000, // tell a worker to stop after this much quiet
   chunkChars: 32 * 1024, // split job payloads larger than this
+  reuseIdle: false, // reuse live idle workers for new conversations instead of minting new Tasks
 };
 
 export class BridgeError extends Error {
@@ -30,6 +32,8 @@ export class Broker {
     this.cfg.mintWorker ??= () => randomUUID();
     this.waiters = new Map(); // workerId -> () => void
     this.log = opts.log ?? (() => {});
+    this.onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : () => {};
+    this.tools = toolNames(opts.deviceName ?? '');
   }
 
   // ---------- OpenCode side ----------
@@ -98,7 +102,13 @@ export class Broker {
     this.#encodeChunks(job);
     this.#dispatch(job);
     this.log('request', { job: job.id, lane: job.laneId, mode, payload: payload.mode, convo: convo.length });
-    return { jobId: job.id, promise: job.promise, cancel: () => this.cancel(job.id) };
+    return {
+      jobId: job.id,
+      workerId: job.workerId,
+      waitingForNewTasks: this.minted.has(job.workerId),
+      promise: job.promise,
+      cancel: () => this.cancel(job.id),
+    };
   }
 
   cancel(jobId) {
@@ -156,7 +166,7 @@ export class Broker {
     if (!job) throw new BridgeError('unknown_job', `no job ${job_id}`, 404);
     if (job.status === 'done') return { accepted: true, duplicate: true };
     if (job.status !== 'assigned') {
-      return { accepted: false, reason: `job is ${job.status}; nothing to do, call next_job again` };
+      return { accepted: false, reason: `job is ${job.status}; nothing to do, call ${this.tools.nextJob} again` };
     }
     const names = new Set(job.tools.map((t) => t.name));
     const calls = [];
@@ -199,13 +209,14 @@ export class Broker {
       lane.lastActive = this.now();
     }
     this.log('result', { job: job.id, lane: job.laneId, worker: job.workerId, tool_calls: calls.length });
+    this.#emit('job_done', { job_id: job.id, worker_id: job.workerId, lane_id: job.laneId, tool_calls: calls.length });
     job.resolve(result);
     this.#forget(job);
     return { accepted: true };
   }
 
   // Unbind a worker from its conversation. If the conversation comes back, it starts over
-  // in full on a new Tasks with a new id.
+  // in full on a new Tasks with a new id (or an idle worker if reuseIdle is enabled).
   release(workerId) {
     const w = this.workers.get(workerId);
     if (!w || !w.laneId) return { released: false };
@@ -213,6 +224,7 @@ export class Broker {
     if (lane?.busy) return { released: false, reason: 'a job is in progress on this worker' };
     this.#dropLane(w.laneId);
     this.log('released', { worker: workerId });
+    this.#emit('worker_released', { worker_id: workerId });
     return { released: true };
   }
 
@@ -239,6 +251,14 @@ export class Broker {
   }
 
   // ---------- internals ----------
+
+  #emit(type, payload) {
+    try {
+      this.onEvent(type, payload);
+    } catch {
+      /* listener errors must not disrupt broker transitions */
+    }
+  }
 
   #newLane() {
     const lane = {
@@ -286,6 +306,29 @@ export class Broker {
     return best;
   }
 
+  #findIdleWorker() {
+    let best = null;
+    let bestWaiting = false;
+    for (const w of this.workers.values()) {
+      if (this.#isStale(w)) continue;
+      if (this.#jobFor(w.id)) continue;
+      if (w.laneId) {
+        const lane = this.lanes.get(w.laneId);
+        if (lane?.busy) continue;
+      }
+      const isWaiting = this.waiters.has(w.id);
+      if (
+        !best ||
+        (isWaiting && !bestWaiting) ||
+        (isWaiting === bestWaiting && w.lastSeen > best.lastSeen)
+      ) {
+        best = w;
+        bestWaiting = isWaiting;
+      }
+    }
+    return best;
+  }
+
   #touchWorker(id) {
     let w = this.workers.get(id);
     if (!w) {
@@ -295,6 +338,7 @@ export class Broker {
       this.workers.set(id, w);
       this.minted.delete(id);
       this.log('worker', { worker: id, event: 'joined' });
+      this.#emit('worker_joined', { worker_id: id, lane_id: w.laneId, busy: Boolean(this.#jobFor(id)) });
     }
     w.lastSeen = this.now();
     return w;
@@ -305,13 +349,31 @@ export class Broker {
   }
 
   #dispatch(job) {
-    // A new conversation (a lane with no worker yet) always gets its own new Tasks.
+    let minted = false;
     if (!job.workerId) {
-      const id = this.cfg.mintWorker();
-      this.minted.add(id);
-      job.workerId = id;
+      const idle = this.cfg.reuseIdle ? this.#findIdleWorker() : null;
+      if (idle) {
+        if (idle.laneId) this.#dropLane(idle.laneId);
+        job.workerId = idle.id;
+      } else {
+        const id = this.cfg.mintWorker();
+        this.minted.add(id);
+        job.workerId = id;
+        minted = true;
+      }
     }
     this.#assign(job, job.workerId);
+    if (minted) {
+      this.#emit('worker_minted', { worker_id: job.workerId, lane_id: job.laneId, job_id: job.id });
+    }
+    this.#emit('job_queued', {
+      job_id: job.id,
+      worker_id: job.workerId,
+      lane_id: job.laneId,
+      mode: job.mode,
+      payload_mode: job.payload.mode,
+      waiting_for_new_tasks: this.minted.has(job.workerId),
+    });
   }
 
   #assign(job, workerId) {
@@ -354,7 +416,7 @@ export class Broker {
       part,
       parts: job.chunks.length,
       payload_json_part: job.chunks[part],
-      note: part + 1 < job.chunks.length ? `call get_job_chunk with part ${part + 1}; join the parts in order and parse as JSON` : 'last part',
+      note: part + 1 < job.chunks.length ? `call ${this.tools.getJobChunk} with part ${part + 1}; join the parts in order and parse as JSON` : 'last part',
     };
   }
 
@@ -390,6 +452,7 @@ export class Broker {
       }
     }
     this.log('failed', { job: job.id, code: err.code });
+    this.#emit('job_failed', { job_id: job.id, worker_id: job.workerId, lane_id: job.laneId, code: err.code });
     job.reject(err);
     this.#forget(job);
   }

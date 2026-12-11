@@ -9,3 +9,8 @@ master_bearer
 cookie_secret
 *.log
 .env
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db

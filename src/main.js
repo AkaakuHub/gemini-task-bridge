@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // Starts the OpenAI-compatible endpoint for OpenCode and the MCP endpoint for Tasks in Gemini.
+import { EventEmitter } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
 import { Broker } from './broker.js';
 import { startOpenAiHttp } from './openai.js';
 import { startMcpHttp } from './mcp.js';
 import { WorkerRegistry } from './workers.js';
 import { announcePrompt } from './announce.js';
-import os from 'node:os';
-import path from 'node:path';
+import { startPrompt } from './prompt.js';
+import { resolveDeviceName, toolNames } from './tools.js';
 
 const env = process.env;
 const num = (v, d) => (v ? Number(v) : d);
@@ -15,15 +18,35 @@ const log = (event, data) => console.log(new Date().toISOString(), event, JSON.s
 
 const stateDir = env.BRIDGE_STATE_DIR ?? path.join(os.homedir(), '.config', 'gemini-task-bridge');
 const registry = new WorkerRegistry(path.join(stateDir, 'workers.json'));
+const reuseIdle = env.BRIDGE_REUSE_IDLE !== '0';
+const mention = env.BRIDGE_MENTION ?? '';
+const deviceName = resolveDeviceName(env);
+const mcpTools = toolNames(deviceName);
+const getPrompt = (id) => startPrompt(id, { mention, deviceName });
+
+const events = new EventEmitter();
+events.setMaxListeners(0);
+let lastMintedWorkerId = null;
 
 const broker = new Broker({
   isKnownWorker: (id) => registry.has(id),
-  // Every new OpenCode conversation: issue a worker_id and show the start prompt for its own Tasks.
+  reuseIdle,
+  deviceName,
+  // Issue a worker_id and show the start prompt when a new Tasks is needed.
   mintWorker: () => {
     const id = registry.add();
+    lastMintedWorkerId = id;
     log('worker', { worker: id, event: 'minted' });
-    announcePrompt(id, { reason: 'OpenCode で新しい会話が始まりました。新しい Tasks を開いてこれを貼ってください。' });
+    announcePrompt(id, {
+      reason: 'OpenCode で新しい会話が始まりました。新しい Tasks を開いてこれを貼ってください。',
+      mention,
+      deviceName,
+    });
     return id;
+  },
+  onEvent: (type, payload) => {
+    if (type === 'worker_minted') lastMintedWorkerId = payload.worker_id;
+    events.emit('event', type, payload);
   },
   maxWaitS: num(env.BRIDGE_MAX_WAIT_S, 50),
   jobTimeoutMs: num(env.BRIDGE_JOB_TIMEOUT_S, 900) * 1000,
@@ -35,6 +58,18 @@ const broker = new Broker({
 
 const apiPort = num(env.BRIDGE_API_PORT, 8790);
 const mcpPort = num(env.BRIDGE_MCP_PORT, 8030);
-await startOpenAiHttp(broker, { port: apiPort, log });
-await startMcpHttp(broker, { port: mcpPort, log });
-log('listening', { openai: `http://127.0.0.1:${apiPort}/v1`, mcp: `http://127.0.0.1:${mcpPort}/mcp` });
+await startOpenAiHttp(broker, {
+  port: apiPort,
+  log,
+  events,
+  getPrompt,
+  getLastMinted: () => lastMintedWorkerId,
+});
+await startMcpHttp(broker, { port: mcpPort, log, deviceName });
+log('listening', {
+  openai: `http://127.0.0.1:${apiPort}/v1`,
+  mcp: `http://127.0.0.1:${mcpPort}/mcp`,
+  reuseIdle,
+  device: mcpTools.device || null,
+  tools: [mcpTools.nextJob, mcpTools.getJobChunk, mcpTools.submitResult],
+});

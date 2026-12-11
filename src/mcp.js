@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { BridgeError } from './broker.js';
+import { toolNames } from './tools.js';
 
 function asText(obj) {
   return { content: [{ type: 'text', text: JSON.stringify(obj) }] };
@@ -14,17 +15,19 @@ function asError(err) {
   return { content: [{ type: 'text', text: msg }], isError: true };
 }
 
-export function buildMcpServer(broker) {
-  const server = new McpServer({ name: 'task-bridge', version: '0.1.0' });
+export function buildMcpServer(broker, { deviceName = '' } = {}) {
+  const t = toolNames(deviceName);
+  const prefix = t.device ? `[device: ${t.device}] ` : '';
+  const server = new McpServer({ name: t.device ? `task-bridge-${t.device}` : 'task-bridge', version: '0.1.0' });
 
   server.registerTool(
-    'next_job',
+    t.nextJob,
     {
-      title: 'Read the next job',
+      title: t.device ? `Read the next job (${t.device})` : 'Read the next job',
       description:
-        'Reads the job that the bridge has assigned to this worker, waiting up to wait_s seconds for one. ' +
+        `${prefix}Reads the job that the bridge has assigned to this worker, waiting up to wait_s seconds for one. ` +
         'Returns status "job" with the conversation data, "idle" with retry_after_s, or "stop". ' +
-        'Calling it again before submit_result returns the same job. ' +
+        `Calling it again before ${t.submitResult} returns the same job. ` +
         'It records inside the bridge that this worker is active and which job it holds; it changes nothing outside the bridge.',
       inputSchema: {
         worker_id: z.string().min(1).max(64).describe('The worker_id given in the start prompt (a UUID)'),
@@ -42,10 +45,10 @@ export function buildMcpServer(broker) {
   );
 
   server.registerTool(
-    'get_job_chunk',
+    t.getJobChunk,
     {
-      title: 'Read part of a large job',
-      description: 'Reads one part of a job whose data was split because it is large.',
+      title: t.device ? `Read part of a large job (${t.device})` : 'Read part of a large job',
+      description: `${prefix}Reads one part of a job whose data was split because it is large.`,
       inputSchema: {
         job_id: z.string(),
         part: z.number().int().min(0),
@@ -62,12 +65,12 @@ export function buildMcpServer(broker) {
   );
 
   server.registerTool(
-    'submit_result',
+    t.submitResult,
     {
-      title: 'Submit the reply for a job',
+      title: t.device ? `Submit the reply for a job (${t.device})` : 'Submit the reply for a job',
       description:
-        "Stores the reply for a job and passes it to the owner's coding agent (OpenCode). " +
-        'Tool calls in the reply are run by OpenCode on the owner\'s computer under its own permission settings. ' +
+        `${prefix}Stores the reply for a job and passes it to the owner's coding agent (OpenCode). ` +
+        "Tool calls in the reply are run by OpenCode on the owner's computer under its own permission settings. " +
         'Submitting the same job_id twice has no further effect.',
       inputSchema: {
         job_id: z.string(),
@@ -96,7 +99,10 @@ export function buildMcpServer(broker) {
   return server;
 }
 
-export function startMcpHttp(broker, { host = '127.0.0.1', port = 8030, path = '/mcp', log = () => {} } = {}) {
+export function startMcpHttp(
+  broker,
+  { host = '127.0.0.1', port = 8030, path = '/mcp', log = () => {}, deviceName = '' } = {},
+) {
   const srv = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://local');
     if (url.pathname === '/healthz') {
@@ -127,7 +133,7 @@ export function startMcpHttp(broker, { host = '127.0.0.1', port = 8030, path = '
         log('tool_call', { tool: msg.params?.name, worker: a.worker_id, job: a.job_id, part: a.part });
       }
     }
-    const server = buildMcpServer(broker);
+    const server = buildMcpServer(broker, { deviceName });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => {
       transport.close();
