@@ -14,8 +14,15 @@ Gemini 側の Tasks が `next_job`（またはデバイス名付き `next_job_<d
 
 - **OpenAI 互換 API (`127.0.0.1:8790/v1`)**: `task` / `swarm` / `title` の 3 モデルを提供。`title` はローカルで即答するため Tasks を消費しません。
 - **差分送信 (`mode: delta`)**: 同じ OpenCode 会話は同じ Tasks に割り当て、毎回差分だけを送ります（巻き戻し・編集・手動圧縮時は `mode: full` で再送）。
+  - Gemini 自身の返答は、ツール名だけを照合します。OpenCode が本文や引数を別の形で返してきても（既定値の補完など）全体の再送にはなりません。
+  - 返答を待つ途中で OpenCode が接続を切っても、次は差分のままです。Tasks がそのジョブを読んでいた場合は `after_cancelled_job` で「その返答は届かなかった」と伝えます。
+  - Tasks が会話を覚えていないときは `next_job` に `resend_full: true` を付けると全体が届きます。
+  - `mode: full` で送るときは、直近 6 件より前の長いツール出力（`BRIDGE_TRIM_TOOL_CHARS` 文字超）を先頭と末尾だけに縮めます。
+  - 分割されたジョブには、最新メッセージの役割 `latest_role` と、その始まりのパート番号 `tail_part` を付けます。
+  - 既知の会話が全体の再送になったときは、ブリッジのログに `full_resend` として理由（どのメッセージが変わったか等）を出します。
 - **会話の判定**: OpenCode が付ける `x-opencode-session-id` ヘッダで会話を見分けます。ヘッダの無いクライアントでは、従来どおり履歴のハッシュで判定します。ジョブには会話ごとの `conversation_id` が付きます。
-- **サブエージェントは親と同じ Tasks の中で処理**: OpenCode のサブエージェント（1.x の `task` ツール、V2 の `subagent` ツール）の子セッションは、`x-opencode-parent-session-id` ヘッダで親の会話に結び付け、新しい Tasks や UUID は作りません。親と同じ Tasks に `subagent`（`parent_conversation_id`）の印を付けて毎回 `mode: full` で送り、Tasks はそれを自分のサブエージェントに渡して返答を作ります。子が動いている間、その Tasks は別の会話に再利用されません。OpenCode 1.19.6 と V2 2.5.1 の両方で、偽の Tasks を使った通し確認をしています。
+- **サブエージェントは Tasks 内のサブエージェントが直接やり取り**: OpenCode のサブエージェント（1.x の `task` ツール、V2 の `subagent` ツール）の子セッションは、`x-opencode-parent-session-id` ヘッダで親の会話に結び付けます。新しい Tasks は作らず、子ごとに `sub-<uuid>` のワーカー id を発行し、親の Tasks の `next_job` に `status: "start_subagent"` と、そのサブエージェントに渡す `subagent_prompt` を返します。親はサブエージェントを 1 つ起動するだけで、子の会話はそのサブエージェントが自分の id で `next_job`・`submit_result` を呼んで進めます（1 回目は full、以降は差分）。親の会話に子のやり取りは入りません。子の会話が終わるとサブエージェントには `stop` が返ります。2 分たってもサブエージェントが来ないとき、または止まったときは、親にもう一度 `start_subagent` を返し、全体を送り直します。OpenCode 1.19.6 と V2 2.5.1 の両方で、偽の Tasks を使った通し確認をしています。
+- **長い処理と待機**: 待機中の `next_job` は `conversation`（`opencode_running_tools` / `waiting_for_user` / `none`）と経過秒数を返します。OpenCode が 1 つのツール実行に 15 分以上かかっているとき（`BRIDGE_TOOL_WAIT_STOP_S`）や仕事が 30 分ないときは `stop` を返し、Tasks のステップを使い切らないようにします。止まった Tasks の会話に次のリクエストが来ると、OpenCode の返答の先頭に「その Tasks に送る再開の 1 行」を表示します（TUI プラグインはコピーとトーストも行います）。開始プロンプトでは、長いコマンドをバックグラウンドで動かしてログに書き、コマンド・PID・ログの場所を `.gtb/long-jobs.md` に残し、ログの末尾だけを読むよう指示しています（Desktop Commander の `start_process` / `read_process_output` の考え方を参考にしました）。
 - **アイドル Tasks の自動再利用 (`BRIDGE_REUSE_IDLE`)**: 既定で有効。すでに待機中の生きた Tasks があれば、新しい会話でも新規 UUID を発行せず `mode: full` で再利用します。
 - **複数台対応（デバイス名付き MCP ツール名）**: 既定でホスト名から `next_job_<device>` / `get_job_chunk_<device>` / `submit_result_<device>` を自動生成し、複数台の PC を同じ Gemini アカウントに繋いでもツール名が競合しません（`BRIDGE_DEVICE_NAME` で上書き、空文字でサフィックス無効化）。
 - **OpenCode 画面内の UUID・状態表示**:
@@ -55,6 +62,10 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
 | `BRIDGE_IDLE_STOP_S` | `1800` | 仕事がないワーカーに `stop` を返すまでの秒数 |
 | `BRIDGE_CHUNK_CHARS` | `32768` | この文字数を超えるジョブはチャンク分割 |
 | `BRIDGE_STATE_DIR` | `~/.config/gemini-task-bridge` | 発行済み `worker_id`（`workers.json`）の保存先 |
+| `BRIDGE_TRIM_TOOL_CHARS` | `6000` | full 再送時、これより長い古いツール出力を縮める（`0` で縮めない） |
+| `BRIDGE_TOOL_WAIT_STOP_S` | `900` | OpenCode のツール実行がこの秒数続いたら Tasks に `stop` を返す |
+| `BRIDGE_HIDE_TOOLS` | （なし） | Gemini に見せない OpenCode ツール名（カンマ区切り、例: `subagent,task`） |
+| `BRIDGE_PROMPT_EXTRA_FILE` | （なし） | 開始プロンプトとサブエージェント用プロンプトの末尾に足す文章のファイル |
 
 > **ノート PC / macOS でのヒント**: ネットワーク切替で `os.hostname()` が変わると Gemini 側の MCP ツールキャッシュとずれるため、固定名にしたい場合は `BRIDGE_DEVICE_NAME=my_mac` のように明示指定してください。ツール名を変えたあとは Gemini のカスタムアプリ設定から再同期してください。
 
@@ -82,6 +93,19 @@ npm run fake       # 偽Gemini（Tasks の代わりに手元で動作確認）
   "small_model": "gemini-bridge/title"
 }
 ```
+
+OpenCode の `chunkTimeout`（既定 300 秒）はブリッジが 15 秒ごとに送るキープアライブで延長されるので、Gemini の長いターンでも切れません（OpenCode 1.19.6 で確認）。
+
+### Windows で使うとき
+
+PC ごとの注意は `BRIDGE_PROMPT_EXTRA_FILE` で開始プロンプトに足せます。例:
+
+```text
+OpenCode runs on Windows (PowerShell). Python is started with PYTHONUTF8=1 and PYTHONIOENCODING=utf-8.
+For anything longer than one line, write a .py or .ps1 file under %LOCALAPPDATA%\Temp\opencode\ and run that file instead of passing the code inline.
+```
+
+環境変数 `PYTHONUTF8=1` と `PYTHONIOENCODING=utf-8` は、OpenCode を起動するシェル（またはユーザー環境変数）に設定してください。
 
 ### OpenCode V2 TUI プラグイン（任意）
 

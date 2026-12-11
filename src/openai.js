@@ -3,6 +3,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { BridgeError } from './broker.js';
 import { bridgeNote } from './hash.js';
+import { toolNames } from './tools.js';
 
 // Both models keep one OpenCode session on one Tasks session and send deltas.
 // swarm only asks that Tasks to use its own swarm for the turn.
@@ -48,8 +49,11 @@ function toOpenAiToolCalls(calls) {
 
 export function startOpenAiHttp(
   broker,
-  { host = '127.0.0.1', port = 8790, keepaliveMs = 15_000, log = () => {}, events = null, getPrompt = null, getLastMinted = () => null } = {},
+  { host = '127.0.0.1', port = 8790, keepaliveMs = 15_000, log = () => {}, events = null, getPrompt = null, getLastMinted = () => null, deviceName = '' } = {},
 ) {
+  const resumeLine = (workerId) =>
+    `Go on with the worker loop: call ${toolNames(deviceName).nextJob} with worker_id "${workerId}" now, and keep following the start prompt.`;
+
   function resolveLatestWorkerId() {
     const st = broker.state();
     if (st.waiting_for_new_tasks.length > 0) return st.waiting_for_new_tasks.at(-1);
@@ -117,7 +121,12 @@ export function startOpenAiHttp(
         writeSse(res, 'state', buildSnapshot());
 
         const onBrokerEvent = (type, payload) => {
-          const out = type === 'worker_minted' && getPrompt ? { ...payload, prompt: getPrompt(payload.worker_id) } : payload;
+          const out =
+            type === 'worker_minted' && getPrompt
+              ? { ...payload, prompt: getPrompt(payload.worker_id) }
+              : type === 'resume_needed'
+                ? { ...payload, resume_line: resumeLine(payload.worker_id) }
+                : payload;
           writeSse(res, type, out);
         };
         events?.on('event', onBrokerEvent);
@@ -159,9 +168,9 @@ export function startOpenAiHttp(
     }
     const mid = modelId(reqBody.model);
     const mode = mid.includes('swarm') ? 'swarm' : 'task';
-    const { promise, cancel, workerId, waitingForNewTasks } =
+    const { promise, cancel, workerId, waitingForNewTasks, resumeNeeded, resumeWorkerId } =
       mid === 'title'
-        ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {}, workerId: null, waitingForNewTasks: false }
+        ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {}, workerId: null, waitingForNewTasks: false, resumeNeeded: false }
         : broker.submitRequest({
             swarm: mode === 'swarm',
             messages: reqBody.messages,
@@ -199,6 +208,15 @@ export function startOpenAiHttp(
           role: 'assistant',
           content: bridgeNote(
             `新しい Tasks を開いて、下の開始プロンプトを貼ってください（worker_id: ${workerId}）。\n\n\`\`\`text\n${prompt}\n\`\`\``,
+          ),
+        });
+      }
+      if (!waitingForNewTasks && resumeNeeded && resumeWorkerId) {
+        // The Tasks for this conversation stopped polling. Same block markers, so it is cut out the same way.
+        chunk({
+          role: 'assistant',
+          content: bridgeNote(
+            `この会話の Tasks が止まっています（worker_id: ${resumeWorkerId}）。その Tasks に次の1行を送ってください。Tasks を閉じていたら、新しい Tasks に開始プロンプトを貼り直せば同じ worker_id で続きます。\n\n\`\`\`text\n${resumeLine(resumeWorkerId)}\n\`\`\``,
           ),
         });
       }

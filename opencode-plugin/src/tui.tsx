@@ -137,6 +137,24 @@ export default Plugin.define({
           break
         }
 
+        case "resume_needed": {
+          const workerId = data.worker_id
+          const line = data.resume_line ?? ""
+          if (!workerId || !line) break
+          void copyToClipboard(line).then((copied) => {
+            if (disposed) return
+            context.ui.toast.show({
+              title: "Gemini Tasks が止まっています",
+              message: copied
+                ? `worker_id: ${workerId} の Tasks に貼る再開の1行をコピーしました`
+                : `worker_id: ${workerId} の Tasks に、返答の先頭に出した1行を送ってください`,
+              variant: "warning",
+              duration: 10000,
+            })
+          })
+          break
+        }
+
         case "worker_joined": {
           const workerId = data.worker_id
           if (!workerId) break

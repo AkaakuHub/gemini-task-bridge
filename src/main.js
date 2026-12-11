@@ -8,7 +8,8 @@ import { startOpenAiHttp } from './openai.js';
 import { startMcpHttp } from './mcp.js';
 import { WorkerRegistry } from './workers.js';
 import { announcePrompt } from './announce.js';
-import { startPrompt } from './prompt.js';
+import fs from 'node:fs';
+import { startPrompt, subagentPrompt } from './prompt.js';
 import { resolveDeviceName, toolNames } from './tools.js';
 
 const env = process.env;
@@ -22,7 +23,9 @@ const reuseIdle = env.BRIDGE_REUSE_IDLE !== '0';
 const mention = env.BRIDGE_MENTION ?? '';
 const deviceName = resolveDeviceName(env);
 const mcpTools = toolNames(deviceName);
-const getPrompt = (id) => startPrompt(id, { mention, deviceName });
+// Extra lines for the prompts, such as notes about the computer OpenCode runs on.
+const promptExtra = env.BRIDGE_PROMPT_EXTRA_FILE ? fs.readFileSync(env.BRIDGE_PROMPT_EXTRA_FILE, 'utf8') : '';
+const getPrompt = (id) => startPrompt(id, { mention, deviceName, extra: promptExtra });
 
 const events = new EventEmitter();
 events.setMaxListeners(0);
@@ -41,6 +44,7 @@ const broker = new Broker({
       reason: 'OpenCode で新しい会話が始まりました。新しい Tasks を開いてこれを貼ってください。',
       mention,
       deviceName,
+      extra: promptExtra,
     });
     return id;
   },
@@ -53,6 +57,10 @@ const broker = new Broker({
   workerStaleMs: num(env.BRIDGE_WORKER_STALE_S, 180) * 1000,
   idleStopMs: num(env.BRIDGE_IDLE_STOP_S, 1800) * 1000,
   chunkChars: num(env.BRIDGE_CHUNK_CHARS, 32768),
+  trimToolChars: num(env.BRIDGE_TRIM_TOOL_CHARS, 6000),
+  toolWaitStopMs: num(env.BRIDGE_TOOL_WAIT_STOP_S, 900) * 1000,
+  hideTools: (env.BRIDGE_HIDE_TOOLS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+  subagentPrompt: (id) => subagentPrompt(id, { deviceName, extra: promptExtra }),
   log,
 });
 
@@ -64,6 +72,7 @@ await startOpenAiHttp(broker, {
   events,
   getPrompt,
   getLastMinted: () => lastMintedWorkerId,
+  deviceName,
 });
 await startMcpHttp(broker, { port: mcpPort, log, deviceName });
 log('listening', {

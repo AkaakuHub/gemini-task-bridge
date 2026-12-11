@@ -26,18 +26,20 @@ export function buildMcpServer(broker, { deviceName = '' } = {}) {
       title: t.device ? `Read the next job (${t.device})` : 'Read the next job',
       description:
         `${prefix}Reads the job that the bridge has assigned to this worker, waiting up to wait_s seconds for one. ` +
-        'Returns status "job" with the conversation data, "idle" with retry_after_s, or "stop". ' +
+        'Returns status "job" with the conversation data, "idle" with retry_after_s and what the conversation waits for, ' +
+        '"start_subagent" with a prompt for a new sub-agent of this task, or "stop". ' +
         `Calling it again before ${t.submitResult} returns the same job. ` +
         'It records inside the bridge that this worker is active and which job it holds; it changes nothing outside the bridge.',
       inputSchema: {
         worker_id: z.string().min(1).max(64).describe('The worker_id given in the start prompt (a UUID)'),
         wait_s: z.number().int().min(0).max(120).optional().describe('Seconds to wait for a job'),
+        resend_full: z.boolean().optional().describe('true: send the job in full even if it continues a conversation'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ worker_id, wait_s }) => {
+    async ({ worker_id, wait_s, resend_full }) => {
       try {
-        return asText(await broker.nextJob(worker_id, wait_s ?? broker.cfg.maxWaitS));
+        return asText(await broker.nextJob(worker_id, wait_s ?? broker.cfg.maxWaitS, { resendFull: Boolean(resend_full) }));
       } catch (e) {
         return asError(e);
       }

@@ -61,8 +61,11 @@ export function copyToClipboard(text) {
   return false;
 }
 
-export function announcePrompt(workerId, { reason = '', mention = '', deviceName = '', clipboard = true, out = console.log } = {}) {
-  const prompt = startPrompt(workerId, { mention, deviceName });
+export function announcePrompt(
+  workerId,
+  { reason = '', mention = '', deviceName = '', extra = '', clipboard = true, out = console.log } = {},
+) {
+  const prompt = startPrompt(workerId, { mention, deviceName, extra });
   const copied = clipboard && copyToClipboard(prompt);
   out(`\x07
 ================ 新しい Tasks に貼る開始プロンプト ================

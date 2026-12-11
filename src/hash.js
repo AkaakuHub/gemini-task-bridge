@@ -79,10 +79,12 @@ export function normalizeMessage(m) {
 
 // Call ids are left out of the hash: clients may rename them, and the
 // position of a tool result already ties it to its call.
+// For the model's own turns only the tool names count: the client may store and send back the
+// text or the arguments in another form (trimmed, defaults filled in, paths made absolute), and
+// a mismatch there would resend the whole conversation for nothing. User and tool messages count in full.
 function hashView(m) {
-  const v = { role: m.role, content: m.content };
-  if (m.tool_calls) v.tool_calls = m.tool_calls.map(({ name, arguments: a }) => ({ name, arguments: a }));
-  return v;
+  if (m.role === 'assistant') return { role: m.role, tools: (m.tool_calls ?? []).map((c) => c.name) };
+  return { role: m.role, content: m.content };
 }
 
 // h[i] = sha256(h[i-1] + json(msg[i])). h[i] identifies messages 0..i.

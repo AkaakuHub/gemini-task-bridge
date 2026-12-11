@@ -48,7 +48,7 @@ async function readJob(first) {
   return { ...JSON.parse(json), job_id: first.job_id, request_mode: first.request_mode };
 }
 
-function decide(job) {
+function decide(job, workerId, isSub) {
   const key = job.conversation_id ?? 'main';
   if (job.mode === 'full' || !transcripts.has(key)) transcripts.set(key, []);
   const transcript = transcripts.get(key);
@@ -56,9 +56,13 @@ function decide(job) {
   transcript.push(...msgs);
   const last = transcript.at(-1);
   const tools = (job.tools ?? []).map((t) => t.name);
-  if (job.subagent) {
-    // Stands in for a sub-agent inside the Tasks.
-    return { content: `fake-gemini sub-agent for ${job.conversation_id} (parent ${job.subagent.parent_conversation_id}) answered: ${String(transcript.find((m) => m.role === 'user')?.content ?? '').slice(0, 80)}` };
+  if (isSub) {
+    // A sub-agent of this Tasks, polling with its own id: one tool call, then the answer.
+    const shell = tools.find((n) => n === 'bash' || n === 'shell');
+    if (last?.role === 'user' && shell) {
+      return { content: '', tool_calls: [{ name: shell, arguments: { command: 'ls', description: 'List files' } }] };
+    }
+    return { content: `fake-gemini sub-agent ${workerId} (parent conversation ${job.subagent?.parent_conversation_id}) found: ${String(last?.content ?? '').slice(0, 80)}` };
   }
   // OpenCode 1.x calls its sub-agent tool "task", V2 calls it "subagent".
   if (last?.role === 'user' && /subagent|サブエージェント/i.test(last.content ?? '')) {
@@ -79,24 +83,37 @@ function decide(job) {
   return { content: `fake-gemini (${workerId}) reply #${transcript.filter((m) => m.role === 'user').length}` };
 }
 
-console.log(`[${workerId}] polling ${url} (${toolNextJob})`);
-for (;;) {
-  const r = await call(toolNextJob, { worker_id: workerId, wait_s: waitS });
-  if (r.status === 'stop') {
-    console.log(`[${workerId}] stop: ${r.reason}`);
-    break;
+const delayS = Number(process.env.FAKE_DELAY_S ?? 0); // pretend each turn takes this long
+
+async function runWorker(workerId, isSub = false) {
+  console.log(`[${workerId}] polling ${url} (${toolNextJob})`);
+  for (;;) {
+    const r = await call(toolNextJob, { worker_id: workerId, wait_s: waitS });
+    if (r.status === 'stop') {
+      console.log(`[${workerId}] stop: ${r.reason}`);
+      return;
+    }
+    if (r.status === 'start_subagent') {
+      console.log(`[${workerId}] start_subagent ${r.subagent_worker_id} conv=${r.conversation_id} parent=${r.parent_conversation_id}`);
+      runWorker(r.subagent_worker_id, true).catch((e) => console.log(`[${r.subagent_worker_id}] error ${e.message}`));
+      continue;
+    }
+    if (r.status === 'idle') {
+      if (process.env.FAKE_LOG_IDLE) console.log(`[${workerId}] idle ${JSON.stringify(r)}`);
+      if (r.retry_after_s) await new Promise((res) => setTimeout(res, Math.min(r.retry_after_s, 5) * 1000));
+      continue;
+    }
+    const job = await readJob(r);
+    const size = JSON.stringify(job).length;
+    const n = job.mode === 'full' ? job.messages.length : job.messages_delta.length;
+    console.log(`[${workerId}] ${job.job_id} conv=${job.conversation_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? ' use_swarm' : ''}${job.subagent ? ' subagent_of=' + job.subagent.parent_conversation_id : ''}${job.after_cancelled_job ? ' after_cancelled=' + job.after_cancelled_job : ''} messages=${n} chars=${size}`);
+    if (job.mode === 'full' && process.env.FAKE_LOG_TOOLS) console.log('  tools:', JSON.stringify((job.tools ?? []).filter((t) => process.env.FAKE_LOG_TOOLS === '1' ? true : t.name === process.env.FAKE_LOG_TOOLS).map((t) => process.env.FAKE_LOG_TOOLS === '1' ? t.name : t)));
+    if (delayS) await new Promise((res) => setTimeout(res, delayS * 1000));
+    const reply = decide(job, workerId, isSub);
+    const sub = await call(toolSubmitResult, { job_id: job.job_id, ...reply });
+    console.log(`[${workerId}] submitted ${job.job_id} ${JSON.stringify(sub)}`);
   }
-  if (r.status === 'idle') {
-    if (r.retry_after_s) await new Promise((res) => setTimeout(res, r.retry_after_s * 1000));
-    continue;
-  }
-  const job = await readJob(r);
-  const size = JSON.stringify(job).length;
-  const n = job.mode === 'full' ? job.messages.length : job.messages_delta.length;
-  console.log(`[${workerId}] ${job.job_id} conv=${job.conversation_id} mode=${job.mode} request=${job.request_mode}${job.use_swarm ? ' use_swarm' : ''}${job.subagent ? ' subagent_of=' + job.subagent.parent_conversation_id : ''} messages=${n} chars=${size}`);
-  if (job.mode === 'full' && process.env.FAKE_LOG_TOOLS) console.log('  tools:', JSON.stringify((job.tools ?? []).filter((t) => process.env.FAKE_LOG_TOOLS === '1' ? true : t.name === process.env.FAKE_LOG_TOOLS).map((t) => process.env.FAKE_LOG_TOOLS === '1' ? t.name : t)));
-  const reply = decide(job);
-  const sub = await call(toolSubmitResult, { job_id: job.job_id, ...reply });
-  console.log(`[${workerId}] submitted ${job.job_id} ${JSON.stringify(sub)}`);
 }
+
+await runWorker(workerId);
 await client.close();

@@ -11,6 +11,13 @@ export const DEFAULTS = {
   idleStopMs: 30 * 60 * 1000, // tell a worker to stop after this much quiet
   chunkChars: 32 * 1024, // split job payloads larger than this
   reuseIdle: false, // reuse live idle workers for new conversations instead of minting new Tasks
+  toolWaitStopMs: 15 * 60_000, // tell the Tasks to stop when OpenCode runs one tool step for this long
+  subWaitS: 20, // longest next_job long-poll for a sub-agent worker
+  subDoneWaitMs: 5_000, // a sub-agent whose conversation has ended is told to stop after this
+  respawnMs: 120_000, // ask the parent again if a sub-agent has not called next_job by then
+  hideTools: [], // OpenCode tools Gemini is not offered (and may not call)
+  trimToolChars: 6_000, // in full resends, shorten older tool outputs longer than this (0: never)
+  trimKeepRecent: 6, // ...but never the last this many messages
 };
 
 export class BridgeError extends Error {
@@ -29,6 +36,9 @@ export class Broker {
     this.lanes = new Map(); // id -> lane
     this.jobs = new Map(); // id -> job
     this.minted = new Set(); // worker ids issued for a conversation whose Tasks has not called next_job yet
+    // Sub-agent workers: one per OpenCode sub-agent session. A sub-agent that the parent Tasks starts
+    // polls with this id itself, so the sub-agent's conversation never goes through the parent's context.
+    this.subWorkers = new Map(); // id -> {id, parentWorkerId, laneId, state: pending|notified|active|done, notifiedAt}
     this.cfg.mintWorker ??= () => randomUUID();
     this.waiters = new Map(); // workerId -> () => void
     this.log = opts.log ?? (() => {});
@@ -53,7 +63,7 @@ export class Broker {
       name: t.function?.name ?? t.name,
       description: t.function?.description ?? t.description ?? '',
       parameters: t.function?.parameters ?? t.parameters ?? {},
-    }));
+    })).filter((t) => !this.cfg.hideTools.includes(t.name));
     const hashes = chainHashes(convo);
     const systemHash = sha256(system);
     const toolsHash = sha256(stableStringify(toolDefs));
@@ -61,16 +71,29 @@ export class Broker {
     let payload;
     const parent = parentSessionId ? this.#laneBySession(parentSessionId) : null;
     let lane;
-    if (parent && parent.workerId) {
-      // A sub-agent of a conversation we know: same Tasks as the parent, always in full,
-      // so the Tasks can hand the whole sub-agent conversation to one of its own sub-agents.
+    if (parent && parent.workerId && !this.subWorkers.has(parent.workerId)) {
+      // A sub-agent of a conversation we know. It gets its own sub-agent worker id; the parent
+      // Tasks is asked (status "start_subagent") to start one of its own sub-agents with that id.
       lane = this.#laneBySession(sessionId);
       if (!lane || lane.parentLaneId !== parent.id) {
         if (lane) this.#dropLane(lane.id);
         lane = this.#newLane({ sessionId, parentLaneId: parent.id });
-        lane.workerId = parent.workerId;
       }
-      payload = { mode: 'full', client_system: system, messages: convo, tools: toolDefs };
+      let sw = lane.workerId ? this.subWorkers.get(lane.workerId) : null;
+      if (!sw) {
+        sw = { id: 'sub-' + randomUUID(), parentWorkerId: parent.workerId, laneId: lane.id, state: 'pending', notifiedAt: 0 };
+        this.subWorkers.set(sw.id, sw);
+        lane.workerId = sw.id;
+      }
+      const live = sw.state === 'active' && !this.#subStale(sw);
+      if (!live) sw.state = sw.state === 'notified' ? 'notified' : 'pending';
+      if (live && this.#continues(lane, hashes)) {
+        payload = { mode: 'delta', messages_delta: convo.slice(lane.sentLen) };
+        if (lane.systemHash !== systemHash) payload.system_update = system;
+        if (lane.toolsHash !== toolsHash) payload.tools = toolDefs;
+      } else {
+        payload = { mode: 'full', client_system: system, messages: convo, tools: toolDefs };
+      }
       payload.subagent = { parent_conversation_id: parent.id };
     } else {
       const own = sessionId ? this.#laneBySession(sessionId) : null;
@@ -79,14 +102,18 @@ export class Broker {
         payload = { mode: 'delta', messages_delta: convo.slice(lane.sentLen) };
         if (lane.systemHash !== systemHash) payload.system_update = system;
         if (lane.toolsHash !== toolsHash) payload.tools = toolDefs;
+        if (lane.cancelledJob) payload.after_cancelled_job = lane.cancelledJob;
       } else {
         // Undo, edit or manual compaction of a known conversation: same Tasks, full resend.
+        if (own) this.log('full_resend', this.#whyFull(own, hashes, convo));
         lane = (own && !own.busy ? own : null) ?? this.#findRewound(hashes, sessionId) ?? this.#newLane({ sessionId });
         if (sessionId && !lane.sessionId) lane.sessionId = sessionId;
         payload = { mode: 'full', client_system: system, messages: convo, tools: toolDefs };
       }
     }
     if (swarm) payload.use_swarm = true;
+    if (payload.mode === 'full') this.#trimOldToolOutputs(payload);
+    lane.cancelledJob = null;
     const mode = swarm ? 'swarm' : 'task';
 
     const job = {
@@ -123,10 +150,16 @@ export class Broker {
     this.#encodeChunks(job);
     this.#dispatch(job);
     this.log('request', { job: job.id, lane: job.laneId, mode, payload: payload.mode, convo: convo.length, ...(payload.subagent ? { subagent_of: payload.subagent.parent_conversation_id } : {}) });
+    // The Tasks for this conversation stopped (told to stop, or gone quiet): it has to be told to go on.
+    const resumeNeeded = !this.minted.has(job.workerId) && this.#needsResume(job.workerId);
+    const resumeWorkerId = this.subWorkers.get(job.workerId)?.parentWorkerId ?? job.workerId;
+    if (resumeNeeded) this.#emit('resume_needed', { worker_id: resumeWorkerId, lane_id: job.laneId, job_id: job.id });
     return {
       jobId: job.id,
       workerId: job.workerId,
       waitingForNewTasks: this.minted.has(job.workerId),
+      resumeNeeded,
+      resumeWorkerId,
       promise: job.promise,
       cancel: () => this.cancel(job.id),
     };
@@ -141,19 +174,35 @@ export class Broker {
   // ---------- Gemini side ----------
 
   // Long-poll for the job assigned to this worker. Repeated calls return the same job.
-  async nextJob(workerId, waitS = this.cfg.maxWaitS) {
+  async nextJob(workerId, waitS = this.cfg.maxWaitS, { resendFull = false } = {}) {
     if (!workerId || typeof workerId !== 'string') {
       throw new BridgeError('bad_worker', 'worker_id is required');
     }
-    if (this.cfg.isKnownWorker && !this.cfg.isKnownWorker(workerId)) {
+    const sw = this.subWorkers.get(workerId);
+    if (!sw && this.cfg.isKnownWorker && !this.cfg.isKnownWorker(workerId)) {
       throw new BridgeError('unknown_worker', 'This worker_id is not registered. Use the worker_id from the start prompt.');
     }
+    if (sw?.state === 'done' && !this.#jobFor(workerId)) {
+      return { status: 'stop', reason: 'this sub-agent conversation has ended' };
+    }
     const w = this.#touchWorker(workerId);
+    w.stopped = false;
+    if (sw) sw.state = 'active';
     this.#sweep();
-    const deadline = this.now() + Math.min(Math.max(waitS, 0), this.cfg.maxWaitS) * 1000;
+    const maxWait = sw ? this.cfg.subWaitS : this.cfg.maxWaitS;
+    const deadline = this.now() + Math.min(Math.max(waitS, 0), maxWait) * 1000;
     for (;;) {
+      const spawn = sw ? null : this.#spawnNotice(w.id);
+      if (spawn) return spawn;
       const job = this.#jobFor(w.id);
-      if (job) return this.#jobView(job, 0);
+      if (job) {
+        if (resendFull && job.payload.mode !== 'full') this.#makeFull(job);
+        return this.#jobView(job, 0);
+      }
+      if (sw && this.#subFinished(sw) && this.now() - this.lanes.get(sw.laneId).lastActive >= this.cfg.subDoneWaitMs) {
+        sw.state = 'done';
+        return { status: 'stop', reason: 'the sub-agent conversation has ended; finish now and tell the main agent in one line' };
+      }
       const left = deadline - this.now();
       if (left <= 0) break;
       await new Promise((res) => {
@@ -169,10 +218,23 @@ export class Broker {
       this.#touchWorker(w.id);
     }
     const quiet = this.now() - w.lastJobAt;
-    if (quiet >= this.cfg.idleStopMs) {
-      return { status: 'stop', reason: `no work for ${Math.round(quiet / 60000)} minutes` };
+    const waiting = this.#waitingFor(w.id);
+    if (!sw && waiting.conversation === 'opencode_running_tools' && waiting.since_s * 1000 >= this.cfg.toolWaitStopMs) {
+      // A long command in OpenCode: stop rather than spend steps on idle calls.
+      w.stopped = true;
+      return {
+        status: 'stop',
+        reason: `OpenCode has been running ${waiting.tools.join(', ') || 'tools'} for ${Math.round(waiting.since_s / 60)} minutes. Stop now. When it finishes, OpenCode shows a short message to paste here to go on.`,
+      };
     }
-    return { status: 'idle', retry_after_s: this.#backoff(quiet) };
+    if (!sw && quiet >= this.cfg.idleStopMs) {
+      w.stopped = true;
+      return {
+        status: 'stop',
+        reason: `no work for ${Math.round(quiet / 60000)} minutes. If OpenCode sends more later, it shows a short message to paste here to go on.`,
+      };
+    }
+    return { status: 'idle', retry_after_s: this.#backoff(quiet), ...waiting };
   }
 
   getChunk(jobId, part) {
@@ -218,6 +280,7 @@ export class Broker {
     if (w) w.lastJobAt = this.now();
     const lane = job.laneId ? this.lanes.get(job.laneId) : null;
     if (lane) {
+      lane.lastToolNames = calls.map((c) => c.name);
       const assistant = { role: 'assistant', content: result.content.trim() };
       if (calls.length) assistant.tool_calls = calls.map((c) => ({ ...c, arguments: stableStringify(JSON.parse(c.arguments)) }));
       const history = assistant.content || calls.length ? [...job.convo, assistant] : [...job.convo];
@@ -253,6 +316,12 @@ export class Broker {
   state() {
     this.#sweep();
     return {
+      subagents: [...this.subWorkers.values()].map((sw) => ({
+        id: sw.id,
+        parent_worker: sw.parentWorkerId,
+        lane: sw.laneId,
+        state: sw.state,
+      })),
       workers: [...this.workers.values()].map((w) => ({
         id: w.id,
         lane: w.laneId,
@@ -371,13 +440,121 @@ export class Broker {
   // A worker is in use while any of its conversations has a job running, or its conversation
   // is waiting for OpenCode to run tools (a sub-agent may still be working) and was active recently.
   #workerInUse(workerId) {
+    if (this.subWorkers.has(workerId)) return true; // never reused for another conversation
     for (const lane of this.lanes.values()) {
-      if (lane.workerId !== workerId) continue;
+      const owner = lane.parentLaneId ? this.subWorkers.get(lane.workerId)?.parentWorkerId : lane.workerId;
+      if (owner !== workerId) continue;
       if (lane.busy) return true;
       if (lane.awaitingTools && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
       if (lane.parentLaneId && this.now() - lane.lastActive < this.cfg.jobTimeoutMs) return true;
     }
     return false;
+  }
+
+  // For the log: why a known conversation could not continue with a delta.
+  #whyFull(lane, hashes, convo) {
+    const base = { lane: lane.id, sent: lane.sentLen, now: convo.length };
+    if (lane.busy) return { ...base, reason: 'previous request still running' };
+    if (lane.dirty) return { ...base, reason: 'previous job failed' };
+    let i = 0;
+    while (i < lane.sentLen && i < hashes.length && hashes[i] === lane.hashes[i]) i++;
+    if (i >= lane.sentLen) return { ...base, reason: 'unknown' };
+    if (hashes.length < lane.sentLen && i === hashes.length) return { ...base, reason: 'conversation got shorter (undo)' };
+    return { ...base, reason: 'an earlier message changed', first_changed: i, role: convo[i]?.role ?? null };
+  }
+
+  #needsResume(workerId) {
+    const sw = this.subWorkers.get(workerId);
+    if (sw && sw.state === 'active' && !this.#subStale(sw)) return false;
+    const w = this.workers.get(sw ? sw.parentWorkerId : workerId);
+    return Boolean(w && (w.stopped || this.#isStale(w)));
+  }
+
+  #subStale(sw) {
+    const w = this.workers.get(sw.id);
+    return !w || this.#isStale(w);
+  }
+
+  // The sub-agent's conversation reached a final answer and nothing is pending for it.
+  #subFinished(sw) {
+    const lane = this.lanes.get(sw.laneId);
+    if (!lane) return true;
+    return !lane.busy && !lane.awaitingTools && lane.sentLen > 0 && !this.#jobFor(sw.id);
+  }
+
+  // Asks the parent Tasks to start a sub-agent for a sub-agent conversation that has a job waiting
+  // and no live sub-agent: never started, not started in time, or gone quiet.
+  #spawnNotice(parentWorkerId) {
+    for (const sw of this.subWorkers.values()) {
+      if (sw.parentWorkerId !== parentWorkerId) continue;
+      const job = this.#jobFor(sw.id);
+      if (!job) continue;
+      const due =
+        sw.state === 'pending' ||
+        (sw.state === 'notified' && this.now() - sw.notifiedAt >= this.cfg.respawnMs) ||
+        (sw.state === 'active' && this.#subStale(sw));
+      if (!due) continue;
+      if (sw.state !== 'pending' && job.payload.mode !== 'full') this.#makeFull(job); // a new sub-agent starts empty
+      sw.state = 'notified';
+      sw.notifiedAt = this.now();
+      const lane = this.lanes.get(sw.laneId);
+      this.log('subagent', { worker: sw.id, parent: parentWorkerId, event: 'start_requested' });
+      this.#emit('subagent_requested', { worker_id: sw.id, parent_worker_id: parentWorkerId, lane_id: sw.laneId });
+      return {
+        status: 'start_subagent',
+        subagent_worker_id: sw.id,
+        conversation_id: sw.laneId,
+        parent_conversation_id: lane?.parentLaneId ?? null,
+        subagent_prompt: this.cfg.subagentPrompt ? this.cfg.subagentPrompt(sw.id) : `Use worker_id ${sw.id}.`,
+      };
+    }
+    return null;
+  }
+
+  // Why a worker is idle, so it can tell a long wait for OpenCode from a finished turn.
+  #waitingFor(workerId) {
+    for (const lane of this.lanes.values()) {
+      if (lane.workerId !== workerId) continue;
+      const since = Math.round((this.now() - lane.lastActive) / 1000);
+      if (lane.awaitingTools) {
+        return { conversation: 'opencode_running_tools', tools: lane.lastToolNames ?? [], since_s: since };
+      }
+      if (lane.sentLen > 0) return { conversation: 'waiting_for_user', since_s: since };
+    }
+    return { conversation: 'none' };
+  }
+
+  // Rebuild a queued delta job as a full one (the Tasks lost the conversation, or a new sub-agent).
+  #makeFull(job) {
+    job.payload = {
+      mode: 'full',
+      client_system: job.system,
+      messages: job.convo,
+      tools: job.tools,
+      ...(job.payload.use_swarm ? { use_swarm: true } : {}),
+      ...(job.payload.subagent ? { subagent: job.payload.subagent } : {}),
+    };
+    this.#trimOldToolOutputs(job.payload);
+    job.chunks = null;
+    job.fetchedAt = null;
+    this.#encodeChunks(job);
+  }
+
+  // In a full resend, long tool outputs from earlier turns are cut to their start and end.
+  // The Tasks saw them before; it can run the tool again if it needs the middle.
+  #trimOldToolOutputs(payload) {
+    const max = this.cfg.trimToolChars;
+    if (!max || !Array.isArray(payload.messages)) return;
+    const keepFrom = payload.messages.length - this.cfg.trimKeepRecent;
+    const side = Math.floor(max / 3);
+    payload.messages = payload.messages.map((m, i) => {
+      if (i >= keepFrom || m.role !== 'tool' || typeof m.content !== 'string' || m.content.length <= max) return m;
+      const cut = m.content.length - 2 * side;
+      return {
+        ...m,
+        content: `${m.content.slice(0, side)}\n[... the bridge left out ${cut} characters of this older tool output; run the tool again if you need them ...]\n${m.content.slice(-side)}`,
+      };
+    });
   }
 
   #touchWorker(id) {
@@ -414,6 +591,8 @@ export class Broker {
       }
     }
     this.#assign(job, job.workerId);
+    const sw = this.subWorkers.get(job.workerId);
+    if (sw) this.waiters.get(sw.parentWorkerId)?.(); // the parent may need to start the sub-agent
     if (minted) {
       this.#emit('worker_minted', { worker_id: job.workerId, lane_id: job.laneId, job_id: job.id });
     }
@@ -452,6 +631,14 @@ export class Broker {
     if (text.length <= this.cfg.chunkChars) return;
     job.chunks = [];
     for (let i = 0; i < text.length; i += this.cfg.chunkChars) job.chunks.push(text.slice(i, i + this.cfg.chunkChars));
+    // Where the newest message starts, so the Tasks can check it read up to there.
+    const list = job.payload.messages ?? job.payload.messages_delta ?? [];
+    const last = list.at(-1);
+    job.latest = null;
+    if (last) {
+      const at = text.lastIndexOf(stableStringify(last));
+      job.latest = { latest_role: last.role, ...(at >= 0 ? { tail_part: Math.floor(at / this.cfg.chunkChars) } : {}) };
+    }
   }
 
   #jobView(job, part) {
@@ -464,6 +651,7 @@ export class Broker {
     return {
       ...head,
       payload_mode: job.payload.mode,
+      ...(job.latest ?? {}),
       part,
       parts: job.chunks.length,
       payload_json_part: job.chunks[part],
@@ -496,8 +684,9 @@ export class Broker {
         this.minted.delete(lane.workerId);
         this.#dropLane(lane.id);
       } else if (lane.workerId) {
-        // The Tasks may have seen this job: next time resend in full to the same Tasks.
-        lane.dirty = true;
+        // Not fetched: the Tasks never saw it, so the next delta from sentLen is still right.
+        // Fetched: the next delta repeats these messages and says the reply to this job was dropped.
+        if (job.fetchedAt) lane.cancelledJob = job.id;
       } else {
         this.#dropLane(lane.id);
       }
@@ -511,7 +700,8 @@ export class Broker {
   #dropLane(laneId) {
     const lane = this.lanes.get(laneId);
     if (!lane) return;
-    for (const child of [...this.lanes.values()]) if (child.parentLaneId === laneId) this.lanes.delete(child.id);
+    for (const child of [...this.lanes.values()]) if (child.parentLaneId === laneId) this.#dropLane(child.id);
+    if (lane.workerId && this.subWorkers.get(lane.workerId)?.laneId === laneId) this.subWorkers.delete(lane.workerId);
     const w = lane.workerId ? this.workers.get(lane.workerId) : null;
     if (w && w.laneId === laneId) w.laneId = null;
     this.lanes.delete(laneId);
