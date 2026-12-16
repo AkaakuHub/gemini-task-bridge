@@ -80,7 +80,7 @@ pnpm format
 | `BRIDGE_API_PORT`          | `8790`                               | OpenAI 互換 API のポート                                      |
 | `BRIDGE_MCP_PORT`          | `8030`                               | MCP のポート                                                  |
 | `BRIDGE_DEVICE_NAME`       | ホスト名                             | MCP ツール名の末尾（`next_job_<device>`）。`""` で付けない    |
-| `BRIDGE_REUSE_IDLE`        | `1`                                  | `0` で会話ごとに必ず新しい Tasks                              |
+| `BRIDGE_REUSE_IDLE`        | `0`                                  | `1`で待機中のTasksを別の会話に再利用                          |
 | `BRIDGE_REUSE_QUIET_S`     | `900`                                | この秒数動いていない会話の Tasks だけ再利用する               |
 | `BRIDGE_MENTION`           | なし                                 | 開始プロンプトの先頭に付けるメンション                        |
 | `BRIDGE_MAX_WAIT_S`        | `240`                                | `next_job` が待つ上限秒数                                     |

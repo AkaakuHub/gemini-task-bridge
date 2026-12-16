@@ -21,7 +21,7 @@ const log = (event: string, data: Record<string, unknown>): void =>
 
 const stateDir = env.BRIDGE_STATE_DIR ?? path.join(os.homedir(), '.config', 'gemini-task-bridge');
 const registry = new WorkerRegistry(path.join(stateDir, 'workers.json'));
-const reuseIdle = env.BRIDGE_REUSE_IDLE !== '0';
+const reuseIdle = env.BRIDGE_REUSE_IDLE === '1';
 const mention = env.BRIDGE_MENTION ?? '';
 const deviceName = resolveDeviceName(env);
 const mcpTools = toolNames(deviceName);
