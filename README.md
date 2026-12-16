@@ -52,6 +52,8 @@ pnpm start     # ブリッジ単体
 - 非公式ツール。Gemini の Tasks をこの使い方で動かすことを Google が認めているかは分からない。各自のアカウントで自己責任で使う
 - `pnpm run up` で MCP が Tailscale Funnel からインターネットに公開される。守りは OAuth プロキシと `owner_code` だけなので、`owner_code` は人に見せない・共有しない
 
+`pnpm run up`で新しく発行するアクセストークンの有効期限は1時間、更新トークンは30日です。`MCP_ACCESS_TTL`と`MCP_REFRESH_TTL`で秒数を指定します。
+
 ## 開発
 
 ```bash
