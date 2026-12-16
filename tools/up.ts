@@ -16,7 +16,7 @@ const env = process.env;
 const isWin = process.platform === 'win32';
 const home = os.homedir();
 
-const funnelPort = Number(env.BRIDGE_FUNNEL_PORT ?? 8443); // Funnel allows 443, 8443, 10000
+const funnelPort = Number(env.BRIDGE_FUNNEL_PORT ?? 10000); // Funnel allows 443, 8443, 10000
 const proxyPort = Number(env.BRIDGE_PROXY_PORT ?? 8021);
 const mcpPort = Number(env.BRIDGE_MCP_PORT ?? 8030);
 const proxyConf = env.BRIDGE_PROXY_CONF ?? path.join(home, '.config', 'gemini-task-bridge-proxy');
