@@ -5,7 +5,7 @@ import os from 'node:os';
 
 export const MAX_DEVICE_NAME_LENGTH = 28;
 
-function shortHash(text) {
+function shortHash(text: unknown): string {
   return createHash('sha256').update(String(text)).digest('hex').slice(0, 4);
 }
 
@@ -16,7 +16,7 @@ function shortHash(text) {
  * - trims leading/trailing `_`
  * - caps length at MAX_DEVICE_NAME_LENGTH with a deterministic 4-char hash if truncated
  */
-export function sanitizeDeviceName(raw) {
+export function sanitizeDeviceName(raw: unknown): string {
   if (raw == null) return '';
   const trimmed = String(raw).trim();
   if (!trimmed) return '';
@@ -41,7 +41,10 @@ export function sanitizeDeviceName(raw) {
  * - If BRIDGE_DEVICE_NAME is explicitly set to a non-empty value, sanitizes it (or throws if invalid).
  * - If BRIDGE_DEVICE_NAME is unset, sanitizes fallbackHostname (falling back to `dev_<hash>` if non-ASCII).
  */
-export function resolveDeviceName(env = process.env, fallbackHostname = os.hostname()) {
+export function resolveDeviceName(
+  env: Record<string, string | undefined> = process.env,
+  fallbackHostname: string = os.hostname(),
+): string {
   if (env && Object.hasOwn(env, 'BRIDGE_DEVICE_NAME')) {
     const raw = String(env.BRIDGE_DEVICE_NAME ?? '').trim();
     if (!raw) return '';
@@ -59,7 +62,14 @@ export function resolveDeviceName(env = process.env, fallbackHostname = os.hostn
 /**
  * Build the MCP tool names for a given device name (or unsuffixed if empty).
  */
-export function toolNames(deviceName = '') {
+export interface ToolNames {
+  device: string;
+  nextJob: string;
+  getJobChunk: string;
+  submitResult: string;
+}
+
+export function toolNames(deviceName = ''): ToolNames {
   const device = sanitizeDeviceName(deviceName);
   const suffix = device ? `_${device}` : '';
   return {

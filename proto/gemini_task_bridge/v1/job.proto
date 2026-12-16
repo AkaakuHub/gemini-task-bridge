@@ -1,0 +1,146 @@
+// What the bridge and Tasks in Gemini send each other through the MCP tools
+// next_job, get_job_chunk and submit_result.
+//
+// The tools carry these messages as JSON text. Field names in JSON stay snake_case
+// (json_name), the same names the start prompt tells Tasks to read.
+// A list field that is sent empty and one that is left out mean different things in a few
+// places (see JobPayload.tools); the bridge builds the JSON itself to keep that difference.
+edition = "2023";
+
+package gemini_task_bridge.v1;
+
+import "google/protobuf/struct.proto";
+
+// One tool call in a message from the model.
+message ToolCall {
+  string id = 1;
+  string name = 2;
+  // Arguments as JSON text with sorted keys.
+  string arguments = 3;
+}
+
+// One conversation message after the bridge normalized it.
+message ChatMessage {
+  // "user", "assistant" or "tool".
+  string role = 1;
+  string content = 2;
+  repeated ToolCall tool_calls = 3 [json_name = "tool_calls"];
+  string tool_call_id = 4 [json_name = "tool_call_id"];
+}
+
+// A tool OpenCode offers, in the shape of OpenAI's function tools.
+message ToolDef {
+  string name = 1;
+  string description = 2;
+  // JSON Schema of the arguments.
+  google.protobuf.Value parameters = 3;
+}
+
+message SubagentRef {
+  string parent_conversation_id = 1 [json_name = "parent_conversation_id"];
+}
+
+// The conversation data of one job.
+message JobPayload {
+  // "full": client_system, messages and tools hold the whole conversation.
+  // "delta": messages_delta holds only what came after the last job of this conversation.
+  string mode = 1;
+  string client_system = 2 [json_name = "client_system"];
+  repeated ChatMessage messages = 3;
+  // In delta mode it is sent only when the tools changed, and then also when the new list is empty.
+  repeated ToolDef tools = 4;
+  repeated ChatMessage messages_delta = 5 [json_name = "messages_delta"];
+  string system_update = 6 [json_name = "system_update"];
+  // The job id of the previous job of this conversation, which OpenCode cancelled.
+  string after_cancelled_job = 7 [json_name = "after_cancelled_job"];
+  bool use_swarm = 8 [json_name = "use_swarm"];
+  SubagentRef subagent = 9;
+}
+
+// The head of a next_job or get_job_chunk reply that carries a job.
+// A job that fits in one reply is sent as JobHead and JobPayload fields at the same level.
+message JobHead {
+  // Always "job".
+  string status = 1;
+  string job_id = 2 [json_name = "job_id"];
+  string conversation_id = 3 [json_name = "conversation_id"];
+  // "task" or "swarm".
+  string request_mode = 4 [json_name = "request_mode"];
+}
+
+// One part of a job whose JobPayload JSON is too large for one reply.
+message JobChunk {
+  string status = 1;
+  string job_id = 2 [json_name = "job_id"];
+  string conversation_id = 3 [json_name = "conversation_id"];
+  string request_mode = 4 [json_name = "request_mode"];
+  // JobPayload.mode of the whole payload.
+  string payload_mode = 5 [json_name = "payload_mode"];
+  // Role of the newest message, and the part where it starts.
+  string latest_role = 6 [json_name = "latest_role"];
+  int32 tail_part = 7 [json_name = "tail_part"];
+  int32 part = 8;
+  int32 parts = 9;
+  // A slice of the JobPayload JSON. The parts joined in order parse as one JobPayload.
+  string payload_json_part = 10 [json_name = "payload_json_part"];
+  string note = 11;
+}
+
+// next_job: nothing to do yet, and what the conversation waits for.
+message IdleReply {
+  // Always "idle".
+  string status = 1;
+  // "opencode_running_tools", "waiting_for_user" or "none".
+  string conversation = 2;
+  // Set with "opencode_running_tools": the tools OpenCode is running.
+  repeated string tools = 3;
+  int32 since_s = 4 [json_name = "since_s"];
+}
+
+// next_job: start a sub-agent of this Tasks with the given worker id.
+message StartSubagentReply {
+  // Always "start_subagent".
+  string status = 1;
+  string subagent_worker_id = 2 [json_name = "subagent_worker_id"];
+  string conversation_id = 3 [json_name = "conversation_id"];
+  string parent_conversation_id = 4 [json_name = "parent_conversation_id"];
+  string subagent_prompt = 5 [json_name = "subagent_prompt"];
+}
+
+// next_job: this worker should stop.
+message StopReply {
+  // Always "stop".
+  string status = 1;
+  string reason = 2;
+}
+
+message NextJobRequest {
+  string worker_id = 1 [json_name = "worker_id"];
+  int32 wait_s = 2 [json_name = "wait_s"];
+  bool resend_full = 3 [json_name = "resend_full"];
+}
+
+message GetJobChunkRequest {
+  string job_id = 1 [json_name = "job_id"];
+  int32 part = 2;
+}
+
+message SubmitToolCall {
+  string name = 1;
+  // A JSON object, or JSON text of one.
+  google.protobuf.Value arguments = 2;
+}
+
+message SubmitResultRequest {
+  string job_id = 1 [json_name = "job_id"];
+  string content = 2;
+  repeated SubmitToolCall tool_calls = 3 [json_name = "tool_calls"];
+  // "stop", "tool_calls" or "length".
+  string finish_reason = 4 [json_name = "finish_reason"];
+}
+
+message SubmitResultResponse {
+  bool accepted = 1;
+  bool duplicate = 2;
+  string reason = 3;
+}

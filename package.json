@@ -2,23 +2,41 @@
   "name": "gemini-task-bridge",
   "version": "0.1.0",
   "description": "Lets OpenCode use Tasks in Gemini as its model through an MCP custom app",
-  "main": "src/main.js",
-  "scripts": {
-    "up": "node tools/up.js",
-    "down": "node tools/up.js down",
-    "start": "node src/main.js",
-    "test": "node --test test/*.test.js",
-    "fake": "node tools/fake-gemini.js"
-  },
   "keywords": [],
-  "author": "",
   "license": "MIT",
+  "author": "",
+  "type": "module",
+  "main": "src/main.ts",
+  "scripts": {
+    "up": "tsx tools/up.ts",
+    "down": "tsx tools/up.ts down",
+    "start": "tsx src/main.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc -p .",
+    "fake": "tsx tools/fake-gemini.ts",
+    "generate": "buf generate",
+    "lint:proto": "buf lint",
+    "lint": "oxlint --deny-warnings",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm lint:proto && pnpm test"
+  },
   "dependencies": {
+    "@bufbuild/protobuf": "^2.17.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "tsx": "^4.23.16",
     "zod": "^4.6.7"
   },
-  "type": "module",
+  "devDependencies": {
+    "@bufbuild/buf": "^1.76.0",
+    "@bufbuild/protoc-gen-es": "^2.17.0",
+    "@types/node": "^22.20.8",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "typescript": "^7.0.2"
+  },
   "engines": {
-    "node": ">=20"
-  }
+    "node": ">=20.6"
+  },
+  "packageManager": "pnpm@10.28.0"
 }

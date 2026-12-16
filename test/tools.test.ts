@@ -1,8 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_DEVICE_NAME_LENGTH, resolveDeviceName, sanitizeDeviceName, toolNames } from '../src/tools.js';
-import { startPrompt } from '../src/prompt.js';
-import { Broker } from '../src/broker.js';
+import { MAX_DEVICE_NAME_LENGTH, resolveDeviceName, sanitizeDeviceName, toolNames } from '../src/tools.ts';
+import { startPrompt } from '../src/prompt.ts';
+import { Broker } from '../src/broker.ts';
+import type { Broker as BrokerT } from '../src/broker.ts';
+
+// oxlint-disable-next-line typescript/no-explicit-any
+const nextJob = (b: BrokerT, ...args: Parameters<BrokerT['nextJob']>): Promise<Record<string, any>> =>
+  b.nextJob(...args);
 
 test('sanitizeDeviceName strips domain suffix, normalizes separators, and caps length', () => {
   assert.equal(sanitizeDeviceName('TakeBook.local'), 'takebook');
@@ -59,7 +64,7 @@ test('Broker chunk notes use device-scoped tool names when deviceName is set', a
     messages: [{ role: 'user', content: 'x'.repeat(300) }],
     tools: [],
   });
-  const first = await b.nextJob('W1', 1);
+  const first = await nextJob(b, 'W1', 1);
   assert.match(first.note, /get_job_chunk_takebook/);
   b.submitResult({ job_id: first.job_id, content: 'ok' });
   await r.promise;

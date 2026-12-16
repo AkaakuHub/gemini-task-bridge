@@ -1,63 +1,103 @@
 // OpenAI-compatible endpoint for OpenCode. Bound to 127.0.0.1 only.
+import type { EventEmitter } from 'node:events';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { BridgeError } from './broker.js';
-import { bridgeNote } from './hash.js';
-import { toolNames } from './tools.js';
+import { BridgeError } from './broker.ts';
+import type { Broker, BrokerEventType, JobResult, OpenAiTool, ResultToolCall } from './broker.ts';
+import type { RawMessage } from './hash.ts';
+import { bridgeNote } from './hash.ts';
+import { toolNames } from './tools.ts';
 
 // Both models keep one OpenCode session on one Tasks session and send deltas.
 // swarm only asks that Tasks to use its own swarm for the turn.
 // title is answered here without Gemini, for OpenCode's small_model (session titles).
 export const MODELS = [{ id: 'task' }, { id: 'swarm' }, { id: 'title' }];
 
-function modelId(model) {
-  return String(model ?? '').split('/').at(-1);
+function modelId(model: unknown): string {
+  return (
+    String(model ?? '')
+      .split('/')
+      .at(-1) ?? ''
+  );
 }
 
 // A short title from the last user message, so title requests never take a Tasks session.
-export function localTitle(messages) {
-  const user = [...(messages ?? [])].reverse().find((m) => m.role === 'user');
-  let text = user?.content;
-  if (Array.isArray(text)) text = text.filter((p) => p.type === 'text').map((p) => p.text).join(' ');
-  text = String(text ?? '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+export function localTitle(messages: RawMessage[] | null | undefined): string {
+  const user = (messages ?? []).findLast((m) => m.role === 'user');
+  let raw: unknown = user?.content;
+  if (Array.isArray(raw)) {
+    raw = (raw as { type?: string; text?: string }[])
+      .filter((p) => p.type === 'text')
+      .map((p) => p.text)
+      .join(' ');
+  }
+  const text = String(raw ?? '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (!text) return 'New session';
   return text.length > 50 ? text.slice(0, 50).trimEnd() + '…' : text;
 }
 
-function sendJson(res, status, obj) {
+function sendJson(res: http.ServerResponse, status: number, obj: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
 }
 
-function header(req, name) {
+function header(req: http.IncomingMessage, name: string): string | null {
   const v = req.headers[name];
   const s = Array.isArray(v) ? v[0] : v;
   return typeof s === 'string' && s.trim() ? s.trim() : null;
 }
 
-function writeSse(res, event, data) {
+function writeSse(res: http.ServerResponse, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function toOpenAiToolCalls(calls) {
+function toOpenAiToolCalls(calls: ResultToolCall[]) {
   return calls.map((c, index) => ({
     index,
     id: c.id,
-    type: 'function',
+    type: 'function' as const,
     function: { name: c.name, arguments: c.arguments },
   }));
 }
 
+interface ChatRequestBody {
+  model?: string;
+  messages: RawMessage[];
+  tools?: OpenAiTool[];
+  stream?: boolean;
+}
+
+export interface OpenAiHttpOptions {
+  host?: string;
+  port?: number;
+  keepaliveMs?: number;
+  events?: EventEmitter | null;
+  getPrompt?: ((workerId: string) => string) | null;
+  getLastMinted?: () => string | null;
+  deviceName?: string;
+}
+
 export function startOpenAiHttp(
-  broker,
-  { host = '127.0.0.1', port = 8790, keepaliveMs = 15_000, log = () => {}, events = null, getPrompt = null, getLastMinted = () => null, deviceName = '' } = {},
-) {
-  const resumeLine = (workerId) =>
+  broker: Broker,
+  {
+    host = '127.0.0.1',
+    port = 8790,
+    keepaliveMs = 15_000,
+    events = null,
+    getPrompt = null,
+    getLastMinted = () => null,
+    deviceName = '',
+  }: OpenAiHttpOptions = {},
+): Promise<http.Server> {
+  const resumeLine = (workerId: string): string =>
     `Go on with the worker loop: call ${toolNames(deviceName).nextJob} with worker_id "${workerId}" now, and keep following the start prompt.`;
 
-  function resolveLatestWorkerId() {
+  function resolveLatestWorkerId(): string | null {
     const st = broker.state();
-    if (st.waiting_for_new_tasks.length > 0) return st.waiting_for_new_tasks.at(-1);
-    const live = st.workers.filter((w) => !w.stale).sort((a, b) => a.last_seen_s_ago - b.last_seen_s_ago);
+    if (st.waiting_for_new_tasks.length > 0) return st.waiting_for_new_tasks.at(-1) ?? null;
+    const live = st.workers.filter((w) => !w.stale).toSorted((a, b) => a.last_seen_s_ago - b.last_seen_s_ago);
     return live[0]?.id ?? getLastMinted() ?? null;
   }
 
@@ -83,7 +123,7 @@ export function startOpenAiHttp(
   }
 
   const srv = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://local');
+    const url = new URL(req.url ?? '/', 'http://local');
     try {
       if (req.method === 'GET' && (url.pathname === '/v1/models' || url.pathname === '/models')) {
         sendJson(res, 200, {
@@ -120,12 +160,12 @@ export function startOpenAiHttp(
         res.flushHeaders?.();
         writeSse(res, 'state', buildSnapshot());
 
-        const onBrokerEvent = (type, payload) => {
+        const onBrokerEvent = (type: BrokerEventType, payload: Record<string, unknown>) => {
           const out =
             type === 'worker_minted' && getPrompt
-              ? { ...payload, prompt: getPrompt(payload.worker_id) }
+              ? { ...payload, prompt: getPrompt(payload.worker_id as string) }
               : type === 'resume_needed'
-                ? { ...payload, resume_line: resumeLine(payload.worker_id) }
+                ? { ...payload, resume_line: resumeLine(payload.worker_id as string) }
                 : payload;
           writeSse(res, type, out);
         };
@@ -152,15 +192,16 @@ export function startOpenAiHttp(
       sendJson(res, 404, { error: { message: 'not found' } });
     } catch (e) {
       const status = e instanceof BridgeError ? e.status : 500;
-      if (!res.headersSent) sendJson(res, status, { error: { message: e.message, code: e.code ?? 'internal' } });
+      const err = e as Partial<BridgeError>;
+      if (!res.headersSent) sendJson(res, status, { error: { message: err.message, code: err.code ?? 'internal' } });
       else res.end();
     }
   });
 
-  async function handleChat(req, res) {
+  async function handleChat(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     let body = '';
     for await (const chunk of req) body += chunk;
-    let reqBody;
+    let reqBody: ChatRequestBody;
     try {
       reqBody = JSON.parse(body);
     } catch {
@@ -170,7 +211,18 @@ export function startOpenAiHttp(
     const mode = mid.includes('swarm') ? 'swarm' : 'task';
     const { promise, cancel, workerId, waitingForNewTasks, resumeNeeded, resumeWorkerId } =
       mid === 'title'
-        ? { promise: Promise.resolve({ content: localTitle(reqBody.messages), tool_calls: [], finish_reason: 'stop' }), cancel: () => {}, workerId: null, waitingForNewTasks: false, resumeNeeded: false }
+        ? {
+            promise: Promise.resolve<JobResult>({
+              content: localTitle(reqBody.messages),
+              tool_calls: [],
+              finish_reason: 'stop',
+            }),
+            cancel: () => {},
+            workerId: null,
+            waitingForNewTasks: false,
+            resumeNeeded: false,
+            resumeWorkerId: null,
+          }
         : broker.submitRequest({
             swarm: mode === 'swarm',
             messages: reqBody.messages,
@@ -194,14 +246,20 @@ export function startOpenAiHttp(
       });
       res.write(': waiting for Gemini\n\n');
       const ka = setInterval(() => res.write(': waiting\n\n'), keepaliveMs);
-      const chunk = (delta, finish_reason = null) =>
+      const chunk = (delta: Record<string, unknown>, finish_reason: string | null = null) =>
         res.write(
           'data: ' +
-            JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason }] }) +
+            JSON.stringify({
+              id,
+              object: 'chat.completion.chunk',
+              created,
+              model,
+              choices: [{ index: 0, delta, finish_reason }],
+            }) +
             '\n\n',
         );
       if (waitingForNewTasks && workerId) {
-        // Shown in OpenCode's reply. hash.js cuts this block out again, so it never reaches Gemini
+        // Shown in OpenCode's reply. hash.ts cuts this block out again, so it never reaches Gemini
         // and does not change the conversation's hashes.
         const prompt = getPrompt ? getPrompt(workerId) : '';
         chunk({
@@ -227,7 +285,10 @@ export function startOpenAiHttp(
         chunk({}, r.finish_reason);
         res.write('data: [DONE]\n\n');
       } catch (e) {
-        res.write('data: ' + JSON.stringify({ error: { message: e.message, code: e.code ?? 'internal' } }) + '\n\n');
+        const err = e as Partial<BridgeError>;
+        res.write(
+          'data: ' + JSON.stringify({ error: { message: err.message, code: err.code ?? 'internal' } }) + '\n\n',
+        );
       } finally {
         finished = true;
         clearInterval(ka);
@@ -239,7 +300,7 @@ export function startOpenAiHttp(
     try {
       const r = await promise;
       finished = true;
-      const message = { role: 'assistant', content: r.content || null };
+      const message: Record<string, unknown> = { role: 'assistant', content: r.content || null };
       if (r.tool_calls.length) message.tool_calls = toOpenAiToolCalls(r.tool_calls).map(({ index, ...rest }) => rest);
       sendJson(res, 200, {
         id,

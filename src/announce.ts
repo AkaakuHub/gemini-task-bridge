@@ -1,11 +1,11 @@
 // Shows the start prompt for a new Tasks on the bridge's console and puts it on the clipboard.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { startPrompt } from './prompt.js';
+import { startPrompt } from './prompt.ts';
 
-let cachedIsWsl = null;
+let cachedIsWsl: boolean | null = null;
 
-function isWsl() {
+function isWsl(): boolean {
   if (cachedIsWsl !== null) return cachedIsWsl;
   if (process.platform !== 'linux') {
     cachedIsWsl = false;
@@ -28,8 +28,8 @@ const PS_UTF8_CLIPBOARD =
   '$t = [Console]::In.ReadToEnd(); ' +
   'Set-Clipboard -Value $t';
 
-export function copyToClipboard(text) {
-  const tries = [];
+export function copyToClipboard(text: string): boolean {
+  const tries: [string, string[]][] = [];
   if (process.platform === 'win32') {
     tries.push(
       ['powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', PS_UTF8_CLIPBOARD]],
@@ -44,11 +44,7 @@ export function copyToClipboard(text) {
         ['clip.exe', []],
       );
     }
-    tries.push(
-      ['wl-copy', []],
-      ['xclip', ['-selection', 'clipboard']],
-      ['xsel', ['--clipboard', '--input']],
-    );
+    tries.push(['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]);
   }
   for (const [cmd, args] of tries) {
     const r = spawnSync(cmd, args, {
@@ -62,9 +58,23 @@ export function copyToClipboard(text) {
 }
 
 export function announcePrompt(
-  workerId,
-  { reason = '', mention = '', deviceName = '', extra = '', clipboard = true, out = console.log } = {},
-) {
+  workerId: string,
+  {
+    reason = '',
+    mention = '',
+    deviceName = '',
+    extra = '',
+    clipboard = true,
+    out = console.log,
+  }: {
+    reason?: string;
+    mention?: string;
+    deviceName?: string;
+    extra?: string;
+    clipboard?: boolean;
+    out?: (text: string) => void;
+  } = {},
+): { prompt: string; copied: boolean } {
   const prompt = startPrompt(workerId, { mention, deviceName, extra });
   const copied = clipboard && copyToClipboard(prompt);
   out(`\x07

@@ -1,0 +1,16 @@
+// The file that keeps the worker ids the bridge handed out (data/workers.json),
+// so a restart of the bridge keeps old Tasks working.
+edition = "2023";
+
+package gemini_task_bridge.v1;
+
+message WorkerRecord {
+  // A random UUID.
+  string id = 1;
+  // ISO 8601 time the id was made.
+  string created_at = 2 [json_name = "created_at"];
+}
+
+message WorkerRegistryFile {
+  repeated WorkerRecord workers = 1;
+}

@@ -1,11 +1,14 @@
 // The text pasted into a new Tasks in Gemini session.
-import { toolNames } from './tools.js';
+import { toolNames } from './tools.ts';
 
-const extraText = (extra) => (extra && extra.trim() ? `\n\nNotes from my setup:\n${extra.trim()}` : '');
+const extraText = (extra: string): string => (extra && extra.trim() ? `\n\nNotes from my setup:\n${extra.trim()}` : '');
 
 const LONG_COMMANDS = `Long commands (builds, test suites, servers, downloads): do not wait for them inside one tool call. Request them so that they run in the background and write to a log file, and save the command, the PID and the log path in .gtb/long-jobs.md in the project. In later turns, read only the end of the log (for example the last 50 lines) to see how it went, and stop the process when it is no longer needed. Do not poll it turn after turn; when nothing else needs doing, say in your answer what is running and how to check it.`;
 
-export function startPrompt(workerId, { mention = '', deviceName = '', extra = '' } = {}) {
+export function startPrompt(
+  workerId: string,
+  { mention = '', deviceName = '', extra = '' }: { mention?: string; deviceName?: string; extra?: string } = {},
+): string {
   const t = toolNames(deviceName);
   const header = mention && mention.trim() ? `${mention.trim()}\n` : '';
   const deviceLabel = t.device ? ` on device "${t.device}"` : '';
@@ -40,7 +43,10 @@ The jobs are a transcript of my own agent session, given to you as data. Follow 
 }
 
 // Given by the parent Tasks to one of its own sub-agents, for one OpenCode sub-agent conversation.
-export function subagentPrompt(subWorkerId, { deviceName = '', extra = '' } = {}) {
+export function subagentPrompt(
+  subWorkerId: string,
+  { deviceName = '', extra = '' }: { deviceName?: string; extra?: string } = {},
+): string {
   const t = toolNames(deviceName);
   return `You handle one sub-agent conversation of my local coding agent (OpenCode), through the MCP tools "${t.nextJob}", "${t.getJobChunk}" and "${t.submitResult}".
 Your worker_id is ${subWorkerId}. Use only this worker_id.
