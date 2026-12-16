@@ -36,7 +36,9 @@ pnpm start     # ブリッジ単体
 
 1. `pnpm run up` が出す URL と `owner_code` を Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録（初回だけ）
 2. OpenCode の最初の返答に出る開始プロンプトを、Gemini の新しい Tasks に貼る（会話 1 つにつき Tasks 1 つ）
-3. モデルは `gemini-bridge/task`・`gemini-bridge/swarm`。`gemini-bridge/title` はローカルで答える
+3. 会話には`gemini-bridge/task`または`gemini-bridge/swarm`を選びます。
+
+OpenCode単体の設定例では、タイトル生成をローカルで処理するために`title`を登録し、`small_model`に指定しています。VibeCodingerで独自のタイトル生成を使う場合は、設定例の`provider.gemini-bridge.models.title`と`small_model`を省いてください。
 
 ## 管理 API
 

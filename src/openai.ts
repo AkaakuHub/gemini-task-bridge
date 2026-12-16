@@ -11,7 +11,7 @@ import { toolNames } from './tools.ts';
 // Both models keep one OpenCode session on one Tasks session and send deltas.
 // swarm only asks that Tasks to use its own swarm for the turn.
 // title is answered here without Gemini, for OpenCode's small_model (session titles).
-export const MODELS = [{ id: 'task' }, { id: 'swarm' }, { id: 'title' }];
+export const MODELS = [{ id: 'task' }, { id: 'swarm' }];
 
 function modelId(model: unknown): string {
   return (
