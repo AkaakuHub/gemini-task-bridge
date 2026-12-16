@@ -40,7 +40,7 @@ pnpm run down  # Funnel のポートだけ閉じる
 pnpm start     # ブリッジ単体
 ```
 
-1. `pnpm run up` が出す URL と `owner_code` を Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録（初回だけ）
+1. `pnpm run up` が出すURLを Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録し、起動時に案内されたファイルの`owner_code`を承認画面で入力します。
 2. OpenCode の最初の返答に出る開始プロンプトを、Gemini の新しい Tasks に貼る（会話 1 つにつき Tasks 1 つ）
 3. モデルは `gemini-bridge/task`・`gemini-bridge/swarm`。`gemini-bridge/title` はローカルで答える
 
@@ -57,6 +57,8 @@ pnpm start     # ブリッジ単体
 
 - 非公式ツール。Gemini の Tasks をこの使い方で動かすことを Google が認めているかは分からない。各自のアカウントで自己責任で使う
 - `pnpm run up` で MCP が Tailscale Funnel からインターネットに公開される。守りは OAuth プロキシと `owner_code` だけなので、`owner_code` は人に見せない・共有しない
+
+`pnpm run up`で新しく発行するアクセストークンの有効期限は1時間、更新トークンは30日です。`MCP_ACCESS_TTL`と`MCP_REFRESH_TTL`で秒数を指定します。
 
 ## 開発
 
@@ -86,7 +88,7 @@ pnpm format
 | `BRIDGE_API_PORT`          | `8790`                               | OpenAI 互換 API のポート                                      |
 | `BRIDGE_MCP_PORT`          | `8030`                               | MCP のポート                                                  |
 | `BRIDGE_DEVICE_NAME`       | ホスト名                             | MCP ツール名の末尾（`next_job_<device>`）。`""` で付けない    |
-| `BRIDGE_REUSE_IDLE`        | `1`                                  | `0` で会話ごとに必ず新しい Tasks                              |
+| `BRIDGE_REUSE_IDLE`        | `0`                                  | `1`で待機中のTasksを別の会話に再利用                          |
 | `BRIDGE_REUSE_QUIET_S`     | `900`                                | この秒数動いていない会話の Tasks だけ再利用する               |
 | `BRIDGE_MENTION`           | なし                                 | 開始プロンプトの先頭に付けるメンション                        |
 | `BRIDGE_MAX_WAIT_S`        | `240`                                | `next_job` が待つ上限秒数                                     |

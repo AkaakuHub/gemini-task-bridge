@@ -6,7 +6,8 @@
 import { apiPort, mcpPort, funnelPort, proxyPort } from '../src/ports.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
+import { z } from 'zod';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,7 +21,6 @@ const home = os.homedir();
 const proxyConf = env.BRIDGE_PROXY_CONF ?? path.join(home, '.config', 'gemini-task-bridge-proxy');
 const keepFunnel = env.BRIDGE_KEEP_FUNNEL === '1';
 
-const say = (...a: unknown[]): void => console.log('[up]', ...a);
 const die = (msg: string): never => {
   console.error('[up] ' + msg);
   process.exit(1);
@@ -36,14 +36,7 @@ function tailscaleBin() {
 }
 const TS = tailscaleBin();
 const ts = (args: string[]) => spawnSync(TS, args, { encoding: 'utf8' });
-const funnelArgs = ['funnel', '--bg', `--https=${funnelPort}`, `localhost:${proxyPort}`];
-
-if (process.argv[2] === 'down') {
-  const r = ts([...funnelArgs, 'off']);
-  process.stdout.write(r.stdout ?? '');
-  process.stderr.write(r.stderr ?? '');
-  process.exit(r.status ?? 1);
-}
+const funnelArgs = ['funnel', '--bg', `--https=${funnelPort}`, `http://127.0.0.1:${proxyPort}`];
 
 if (![443, 8443, 10000].includes(funnelPort))
   die('BRIDGE_FUNNEL_PORT は 443・8443・10000 のどれかにしてください（Funnel が使えるのはこの3つだけです）。');
@@ -65,23 +58,37 @@ if (!host)
 const publicHost = funnelPort === 443 ? host : `${host}:${funnelPort}`;
 
 // 2. Make sure the Funnel port is not already serving something else (e.g. Desktop Commander on 443)
-const fs = ts(['funnel', 'status', '--json']);
-if (fs.status === 0 && fs.stdout.trim()) {
-  try {
-    type Handler = { Proxy?: string; Path?: string; Text?: string };
-    const web: Record<string, { Handlers?: Record<string, Handler> }> = JSON.parse(fs.stdout).Web ?? {};
-    const handlers = web[`${host}:${funnelPort}`]?.Handlers ?? {};
-    const other = Object.values(handlers)
-      .map((h) => h.Proxy ?? h.Path ?? h.Text ?? '')
-      .find((t) => t && !t.endsWith(`:${proxyPort}`));
-    if (other)
-      die(
-        `https://${publicHost} はすでに ${other} に向いています。BRIDGE_FUNNEL_PORT で別のポート（443・8443・10000）を選んでください。`,
-      );
-  } catch {
-    /* unknown format: carry on */
-  }
+const statusSchema = z.object({
+  TCP: z.record(z.string(), z.object({ HTTPS: z.boolean().optional() })).optional(),
+  Web: z
+    .record(z.string(), z.object({ Handlers: z.record(z.string(), z.object({ Proxy: z.string().optional() })) }))
+    .optional(),
+  AllowFunnel: z.record(z.string(), z.boolean()).optional(),
+});
+function funnelStatus() {
+  const result = ts(['funnel', 'status', '--json']);
+  if (result.status !== 0) die('Funnelの状態を取得できませんでした。');
+  return statusSchema.parse(JSON.parse(result.stdout));
 }
+function closeFunnel() {
+  const status = funnelStatus();
+  const handlers = status.Web?.[publicHost]?.Handlers;
+  if (
+    !status.AllowFunnel?.[publicHost] ||
+    !handlers ||
+    Object.keys(handlers).length !== 1 ||
+    handlers['/']?.Proxy !== `http://127.0.0.1:${proxyPort}`
+  )
+    return false;
+  return ts([...funnelArgs, 'off']).status === 0;
+}
+if (process.argv[2] === 'down') {
+  if (!closeFunnel()) die('指定した転送先のFunnelを停止できませんでした。');
+  process.exit(0);
+}
+const status = funnelStatus();
+if (status.TCP?.[funnelPort] || status.Web?.[publicHost])
+  die(`${publicHost}は使用中です。BRIDGE_FUNNEL_PORTで別のポートを指定してください。`);
 
 // 3. Proxy script and Python
 function proxyScript(): string {
@@ -127,6 +134,7 @@ function run(
     pipe(c.stdout, process.stdout);
     pipe(c.stderr, process.stderr);
   }
+  c.on('error', fail);
   c.on('exit', (code) => {
     if (!stopping) {
       console.error(`[up] ${name} が終了しました（${code}）。全部止めます。`);
@@ -156,30 +164,44 @@ const waitPort = (port: number, ms = 15000) =>
 
 let stopping = false;
 let funnelOn = false;
-function stop(code = 0) {
-  if (stopping) return;
+function fail(error: Error): never {
+  console.error('[up]', error.message);
+  return stop(1);
+}
+function stop(code = 0): never {
+  if (stopping) process.exit(1);
   stopping = true;
   if (funnelOn && !keepFunnel) {
-    const r = ts([...funnelArgs, 'off']);
-    say(
-      r.status === 0
-        ? `Funnel のポート ${funnelPort} を閉じました。`
-        : `Funnel を閉じられませんでした。pnpm run down を実行してください。`,
-    );
+    try {
+      if (!closeFunnel()) throw new Error();
+    } catch {
+      console.error('Funnelを閉じられませんでした。転送設定を確認してください。');
+      code = 1;
+    }
   }
   for (const c of children) c.kill();
-  setTimeout(() => process.exit(code), 300);
+  process.exit(code);
 }
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 
 // 4. Start the bridge, then the proxy
-run('bridge', process.execPath, ['--import', 'tsx', path.join(root, 'src', 'main.ts')], {}, { inherit: true });
-await waitPort(mcpPort).catch((e) => (console.error('[up] ' + e.message), stop(1)));
-
-mkdirSync(proxyConf, { recursive: true });
 const [py, pre] = python();
-run('proxy', py, [...pre, proxyScript()], {
+const script = proxyScript();
+mkdirSync(proxyConf, { recursive: true, mode: 0o700 });
+const ports = [apiPort, mcpPort, proxyPort];
+if (new Set(ports).size !== ports.length) die('ローカルポートが重複しています。');
+for (const port of ports) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) die('ポート番号が不正です。');
+  await new Promise<void>((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => server.close(() => resolve()));
+  });
+}
+run('bridge', process.execPath, ['--import', 'tsx', path.join(root, 'src', 'main.ts')], {}, { inherit: true });
+await waitPort(mcpPort).catch(fail);
+run('proxy', py, [...pre, script], {
   MCP_PROXY_HOST: '127.0.0.1',
   MCP_PROXY_PORT: String(proxyPort),
   MCP_UPSTREAM_HOST: '127.0.0.1',
@@ -188,10 +210,12 @@ run('proxy', py, [...pre, proxyScript()], {
   MCP_PUBLIC_HOST: publicHost,
   MCP_STREAM_TIMEOUT: env.MCP_STREAM_TIMEOUT ?? '0',
   MCP_UPSTREAM_TIMEOUT: env.MCP_UPSTREAM_TIMEOUT ?? String(Number(env.BRIDGE_MAX_WAIT_S ?? 240) + 60), // next_job waits up to BRIDGE_MAX_WAIT_S
+  MCP_ACCESS_TTL: env.MCP_ACCESS_TTL ?? '3600',
+  MCP_REFRESH_TTL: env.MCP_REFRESH_TTL ?? String(30 * 86400),
   PYTHONUNBUFFERED: '1',
   PYTHONUTF8: '1',
 });
-await waitPort(proxyPort).catch((e) => (console.error('[up] ' + e.message), stop(1)));
+await waitPort(proxyPort).catch(fail);
 
 // 5. Funnel
 const fr = ts(funnelArgs);
@@ -203,13 +227,7 @@ if (fr.status === 0) {
     `[up] Funnel が無効という表示なら、出てきたリンクを開いて有効にしてから pnpm run up をやり直してください。`,
   );
   console.error(`[up] Linux では sudo tailscale set --operator=$USER が要ることがあります。`);
-}
-
-let ownerCode = '';
-try {
-  ownerCode = readFileSync(path.join(proxyConf, 'owner_code'), 'utf8').trim();
-} catch {
-  /* created by the proxy on first start */
+  stop(1);
 }
 
 let reach = '未確認';
@@ -232,8 +250,8 @@ console.log(`
 
    https://${publicHost}/mcp
 
- 承認画面で入れる owner_code:
-   ${ownerCode || '(' + path.join(proxyConf, 'owner_code') + ' を見てください)'}
+ 承認画面で使うowner_codeの保存先:
+   ${path.join(proxyConf, 'owner_code')}
 
  外からの疎通: ${reach}
  OpenCode:     http://127.0.0.1:${apiPort}/v1
