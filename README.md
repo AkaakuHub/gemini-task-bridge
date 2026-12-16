@@ -38,7 +38,7 @@ pnpm start     # ブリッジ単体
 2. OpenCode の最初の返答に出る開始プロンプトを、Gemini の新しい Tasks に貼る（会話 1 つにつき Tasks 1 つ）
 3. 会話には`gemini-bridge/task`または`gemini-bridge/swarm`を選びます。
 
-OpenCode単体の設定例では、タイトル生成をローカルで処理するために`title`を登録し、`small_model`に指定しています。VibeCodingerで独自のタイトル生成を使う場合は、設定例の`provider.gemini-bridge.models.title`と`small_model`を省いてください。
+OpenCodeでタイトル生成だけをローカル処理にする場合は、設定例の`title`を登録したまま、`small_model`の代わりに`agent.title.model`を`gemini-bridge/title`に指定します。VibeCodingerでは設定のプロバイダー一覧からOpenCodeを開き、`gemini-bridge/title`を非表示にします。
 
 ## 管理 API
 
