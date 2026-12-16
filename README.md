@@ -26,6 +26,12 @@ pnpm install
 cp opencode.example.json opencode.json   # または ~/.config/opencode/opencode.json
 ```
 
+ポートを変更する場合は、リポジトリ直下の`.config/ports.json`に変更する項目だけを書きます。環境変数が優先されます。停止するまでは設定を変更しないでください。
+
+```json
+{ "funnelPort": 10000, "proxyPort": 8021, "apiPort": 8790, "mcpPort": 8030 }
+```
+
 ## 起動
 
 ```bash
@@ -93,7 +99,7 @@ pnpm format
 | `BRIDGE_HIDE_TOOLS`        | なし                                 | Gemini に見せないツール名（カンマ区切り）                     |
 | `BRIDGE_PROMPT_EXTRA_FILE` | なし                                 | 開始プロンプトの末尾に足す文章のファイル                      |
 | `BRIDGE_STATE_DIR`         | `~/.config/gemini-task-bridge`       | `workers.json` の置き場所                                     |
-| `BRIDGE_FUNNEL_PORT`       | `10000`                              | Funnel のポート（443・8443・10000）                           |
+| `BRIDGE_FUNNEL_PORT`       | `8443`                               | Funnel のポート（443・8443・10000）                           |
 | `BRIDGE_PROXY_PORT`        | `8021`                               | OAuth プロキシのポート                                        |
 | `BRIDGE_PROXY_CONF`        | `~/.config/gemini-task-bridge-proxy` | プロキシの設定（`owner_code` など）                           |
 | `BRIDGE_PROXY_SCRIPT`      | 同梱                                 | 別の `server.py` を使うときのパス                             |

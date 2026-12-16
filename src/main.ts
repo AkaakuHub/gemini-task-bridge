@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Starts the OpenAI-compatible endpoint for OpenCode and the MCP endpoint for Tasks in Gemini.
+import { apiPort, mcpPort } from './ports.ts';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,8 +71,6 @@ const broker = new Broker({
   log,
 });
 
-const apiPort = num(env.BRIDGE_API_PORT, 8790);
-const mcpPort = num(env.BRIDGE_MCP_PORT, 8030);
 await startOpenAiHttp(broker, {
   port: apiPort,
   events,

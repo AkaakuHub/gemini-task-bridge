@@ -3,6 +3,7 @@
 // endpoint, and a Tailscale Funnel on its own HTTPS port, then prints the URL to paste
 // into Gemini's custom apps. Ctrl+C stops everything and turns that Funnel port off.
 // `pnpm run down` only turns the Funnel port off.
+import { apiPort, mcpPort, funnelPort, proxyPort } from '../src/ports.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, mkdirSync } from 'node:fs';
@@ -16,9 +17,6 @@ const env = process.env;
 const isWin = process.platform === 'win32';
 const home = os.homedir();
 
-const funnelPort = Number(env.BRIDGE_FUNNEL_PORT ?? 10000); // Funnel allows 443, 8443, 10000
-const proxyPort = Number(env.BRIDGE_PROXY_PORT ?? 8021);
-const mcpPort = Number(env.BRIDGE_MCP_PORT ?? 8030);
 const proxyConf = env.BRIDGE_PROXY_CONF ?? path.join(home, '.config', 'gemini-task-bridge-proxy');
 const keepFunnel = env.BRIDGE_KEEP_FUNNEL === '1';
 
@@ -238,7 +236,7 @@ console.log(`
    ${ownerCode || '(' + path.join(proxyConf, 'owner_code') + ' を見てください)'}
 
  外からの疎通: ${reach}
- OpenCode:     http://127.0.0.1:${env.BRIDGE_API_PORT ?? 8790}/v1
+ OpenCode:     http://127.0.0.1:${apiPort}/v1
  Ctrl+C でブリッジとプロキシを止め${keepFunnel ? 'ます' : '、この Funnel のポートも閉じます'}。
 ==============================================================
 `);
