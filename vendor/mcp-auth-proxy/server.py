@@ -16,7 +16,6 @@ Routes:
   /healthz                                      -> liveness (localhost)
 
 Secrets live in ~/.config/mcp-auth-proxy/ (0700):
-  master_bearer  (0600) - long-lived token accepted on /mcp (scripts/curl)
   owner_code     (0600) - password typed into the approve page (editable:
                            replace the file content with your own password)
   cookie_secret  (0600) - HMAC key for the owner login cookie
@@ -63,7 +62,6 @@ UPSTREAM_PORT = int(os.environ.get("MCP_UPSTREAM_PORT", "8010"))
 
 CONF_DIR = os.path.expanduser(os.environ.get(
     "MCP_PROXY_CONF", "~/.config/mcp-auth-proxy"))
-MASTER_BEARER_FILE = os.path.join(CONF_DIR, "master_bearer")
 OWNER_CODE_FILE = os.path.join(CONF_DIR, "owner_code")
 COOKIE_SECRET_FILE = os.path.join(CONF_DIR, "cookie_secret")
 STORE_FILE = os.path.join(CONF_DIR, "store.json")
@@ -393,16 +391,10 @@ def _bearer_from_headers(headers):
 
 
 def _check_mcp_auth(handler):
-    """Return (ok, client_id_or_master)."""
+    """Return (ok, client_id)."""
     token = _bearer_from_headers(handler.headers)
     if not token:
         return False, None
-    try:
-        master = _read_secret(MASTER_BEARER_FILE)
-    except FileNotFoundError:
-        master = ""
-    if master and _ct_eq(token, master):
-        return True, "master"
     with _lock:
         data = _load_store()
         changed = _purge_expired(data)
@@ -1385,7 +1377,7 @@ def main():
         os.chmod(CONF_DIR, 0o700)
     except OSError:
         pass
-    for name in (MASTER_BEARER_FILE, OWNER_CODE_FILE, COOKIE_SECRET_FILE):
+    for name in (OWNER_CODE_FILE, COOKIE_SECRET_FILE):
         if not os.path.exists(name):
             _write_secret_file(name, secrets.token_urlsafe(32))
             print(f"generated {name}")
