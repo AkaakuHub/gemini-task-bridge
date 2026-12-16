@@ -32,7 +32,7 @@ export function localTitle(messages: RawMessage[] | null | undefined): string {
       .join(' ');
   }
   const text = String(raw ?? '')
-    .replace(/^Here is the first message of the conversation:\s*<message>/, '')
+    .replace(/^Here is the first message of the conversation:\s*<message>(.*)<\/message>.*$/s, '$1')
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
