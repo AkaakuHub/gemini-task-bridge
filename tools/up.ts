@@ -31,6 +31,15 @@ const die = (msg: string): never => {
   process.exit(1);
 };
 
+if (process.argv[2] === 'approve') {
+  const [py, pre] = python();
+  const result = spawnSync(py, [...pre, proxyScript(), '--issue'], {
+    env: { ...env, MCP_PROXY_CONF: proxyConf },
+    stdio: 'inherit',
+  });
+  process.exit(result.status ?? 1);
+}
+
 function tailscaleBin() {
   if (env.TAILSCALE) return env.TAILSCALE;
   if (isWin) {
@@ -255,8 +264,7 @@ console.log(`
 
    https://${publicHost}/mcp
 
- 承認画面で使うowner_codeの保存先:
-   ${path.join(proxyConf, 'owner_code')}
+ 新しい接続を承認するときは、別の端末で pnpm run approve を実行してください。
 
  外からの疎通: ${reach}
  OpenCode:     http://127.0.0.1:${apiPort}/v1
