@@ -34,7 +34,7 @@ pnpm run down  # Funnel のポートだけ閉じる
 pnpm start     # ブリッジ単体
 ```
 
-1. `pnpm run up` が出す URL と `owner_code` を Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録（初回だけ）
+1. `pnpm run up` が出すURLを Gemini の **設定 → パーソナル インテリジェンス → アプリ連携 → カスタムアプリ** に登録し、承認画面で接続先を確認します。別の端末で`pnpm run approve`を実行し、表示されたコードを入力します。コードは5分間、1回限り有効です。再発行すると前のコードは無効になります。
 2. OpenCode の最初の返答に出る開始プロンプトを、Gemini の新しい Tasks に貼る（会話 1 つにつき Tasks 1 つ）
 3. モデルは `gemini-bridge/task`・`gemini-bridge/swarm`。`gemini-bridge/title` はローカルで答える
 
@@ -50,7 +50,7 @@ pnpm start     # ブリッジ単体
 ## 注意
 
 - 非公式ツール。Gemini の Tasks をこの使い方で動かすことを Google が認めているかは分からない。各自のアカウントで自己責任で使う
-- `pnpm run up` で MCP が Tailscale Funnel からインターネットに公開される。守りは OAuth プロキシと `owner_code` だけなので、`owner_code` は人に見せない・共有しない
+- `pnpm run up` で MCP が Tailscale Funnel からインターネットに公開される。承認コードは共有しないでください。
 
 ## 開発
 
@@ -95,7 +95,7 @@ pnpm format
 | `BRIDGE_STATE_DIR`         | `~/.config/gemini-task-bridge`       | `workers.json` の置き場所                                     |
 | `BRIDGE_FUNNEL_PORT`       | `8443`                               | Funnel のポート（443・8443・10000）                           |
 | `BRIDGE_PROXY_PORT`        | `8021`                               | OAuth プロキシのポート                                        |
-| `BRIDGE_PROXY_CONF`        | `~/.config/gemini-task-bridge-proxy` | プロキシの設定（`owner_code` など）                           |
+| `BRIDGE_PROXY_CONF`        | `~/.config/gemini-task-bridge-proxy` | OAuthの登録情報とトークンの保存先                             |
 | `BRIDGE_PROXY_SCRIPT`      | 同梱                                 | 別の `server.py` を使うときのパス                             |
 | `BRIDGE_KEEP_FUNNEL`       | なし                                 | `1` で終了時に Funnel を閉じない                              |
 | `TAILSCALE`                | `tailscale`                          | `tailscale` コマンドのパス                                    |

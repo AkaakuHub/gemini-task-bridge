@@ -16,10 +16,7 @@ Routes:
   /healthz                                      -> liveness (localhost)
 
 Secrets live in ~/.config/mcp-auth-proxy/ (0700):
-  master_bearer  (0600) - long-lived token accepted on /mcp (scripts/curl)
-  owner_code     (0600) - password typed into the approve page (editable:
-                           replace the file content with your own password)
-  cookie_secret  (0600) - HMAC key for the owner login cookie
+  approval.sha256 (0600) - single-use approval digest, valid for five minutes
   store.json     (0600) - clients, auth codes, access/refresh tokens
 
 Usability defaults (tuned so MCP clients such as Gemini stay connected):
@@ -28,17 +25,9 @@ Usability defaults (tuned so MCP clients such as Gemini stay connected):
     that retries a refresh with the same token keeps working
     (set MCP_REFRESH_ROTATE=1 to restore rotation, MCP_REFRESH_TTL to
     give refresh tokens a finite lifetime in seconds).
-  * After one successful owner_code approval the browser gets a signed
-    30-day login cookie (MCP_OWNER_COOKIE_TTL; renewed by every owner_code
-    approval, and by a one-click approval once less than half of its
-    lifetime is left); later approvals are a single
-    click, but ONLY for clients whose redirect_uri host is in
-    MCP_TRUSTED_REDIRECT_HOSTS (default: oauth-redirect.googleusercontent.com,gemini.google.com). Any other
-    redirect target always needs owner_code (client registration is open).
 Stdlib only. No third-party dependencies.
 """
 import base64
-import codecs
 import hashlib
 import hmac
 import html as _htmlmod
@@ -50,6 +39,7 @@ import secrets
 import selectors
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -63,9 +53,9 @@ UPSTREAM_PORT = int(os.environ.get("MCP_UPSTREAM_PORT", "8010"))
 
 CONF_DIR = os.path.expanduser(os.environ.get(
     "MCP_PROXY_CONF", "~/.config/mcp-auth-proxy"))
-MASTER_BEARER_FILE = os.path.join(CONF_DIR, "master_bearer")
-OWNER_CODE_FILE = os.path.join(CONF_DIR, "owner_code")
-COOKIE_SECRET_FILE = os.path.join(CONF_DIR, "cookie_secret")
+APPROVAL_FILE = os.path.join(CONF_DIR, "approval.sha256")
+APPROVAL_TTL = 300
+CSRF_KEY = secrets.token_bytes(32)
 STORE_FILE = os.path.join(CONF_DIR, "store.json")
 
 PUBLIC_HOST = os.environ.get("MCP_PUBLIC_HOST", "mcp.example.com")
@@ -78,17 +68,9 @@ REFRESH_TTL = int(os.environ.get("MCP_REFRESH_TTL", "0"))  # 0 = never expires
 REFRESH_ROTATE = os.environ.get("MCP_REFRESH_ROTATE", "0") == "1"
 CODE_TTL = 600             # 10 minutes
 CSRF_TTL = 900             # 15 minutes
-# One-click (cookie-only) approval is allowed ONLY when the client's redirect_uri
-# host is on this list (exact host match, comma separated). Dynamic client
-# registration is open to anyone, so any other redirect target must be approved
-# by typing owner_code every time (an attacker-registered client could otherwise
-# get a one-click approval from a logged-in owner).
 TRUSTED_REDIRECT_HOSTS = {
     h.strip().lower() for h in os.environ.get(
         "MCP_TRUSTED_REDIRECT_HOSTS", "oauth-redirect.googleusercontent.com,gemini.google.com").split(",") if h.strip()}
-OWNER_COOKIE_NAME = "mcp_owner"
-OWNER_COOKIE_TTL = int(os.environ.get("MCP_OWNER_COOKIE_TTL", str(30 * 86400)))
-
 # Abuse / brute-force protection
 AUTH_FAIL_WINDOW = int(os.environ.get("MCP_AUTH_FAIL_WINDOW", "300"))
 AUTH_FAIL_MAX = int(os.environ.get("MCP_AUTH_FAIL_MAX", "5"))
@@ -124,9 +106,6 @@ _dcr_times = []   # monotonic timestamps of DCR registrations
 
 
 def _ct_eq(a, b):
-    """Constant-time equality for str/bytes. hmac.compare_digest() raises
-    TypeError on non-ASCII str, which would crash the handler (and make a
-    non-ASCII owner_code unusable), so compare UTF-8 bytes instead."""
     if not isinstance(a, (str, bytes)) or not isinstance(b, (str, bytes)):
         return False
     if isinstance(a, str):
@@ -136,47 +115,23 @@ def _ct_eq(a, b):
     return hmac.compare_digest(a, b)
 
 
-def _csrf_binding(cookie_val):
-    if not cookie_val:
-        return ""
-    return hashlib.sha256(cookie_val.encode("utf-8")).hexdigest()
+def _csrf_signature(exp, client_id, redirect_uri):
+    payload = json.dumps([exp, client_id, redirect_uri]).encode()
+    return hmac.new(CSRF_KEY, payload, hashlib.sha256).hexdigest()
 
 
-def _csrf_token(cookie_val, client_id, redirect_uri):
+def _csrf_token(client_id, redirect_uri):
     exp = int(time.time()) + CSRF_TTL
-    nonce = secrets.token_urlsafe(16)
-    key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
-    payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
-        separators=(",", ":"), ensure_ascii=True,
-    ).encode("utf-8")
-    sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
-    return f"{exp}.{nonce}.{sig}"
+    return f"{exp}.{_csrf_signature(exp, client_id, redirect_uri)}"
 
 
-def _valid_csrf_token(token, cookie_val, client_id, redirect_uri):
-    if not token:
-        return False
-    parts = token.split(".")
-    if len(parts) != 3:
-        return False
-    exp_s, nonce, sig = parts
+def _valid_csrf_token(token, client_id, redirect_uri):
+    exp, _, sig = token.partition(".")
     try:
-        exp = int(exp_s)
+        expiry = int(exp)
     except ValueError:
         return False
-    if exp < time.time() or not nonce or not sig:
-        return False
-    try:
-        key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
-    except FileNotFoundError:
-        return False
-    payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
-        separators=(",", ":"), ensure_ascii=True,
-    ).encode("utf-8")
-    expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
-    return _ct_eq(sig, expect)
+    return expiry > time.time() and _ct_eq(sig, _csrf_signature(expiry, client_id, redirect_uri))
 
 
 def _auth_rate_limited():
@@ -221,55 +176,6 @@ def _refresh_exp():
     return time.time() + 100 * 365 * 86400  # effectively never
 
 
-def _owner_cookie_value():
-    exp = int(time.time()) + OWNER_COOKIE_TTL
-    key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
-    sig = hmac.new(key, f"owner:{exp}".encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
-
-
-def _owner_cookie_exp(val):
-    """Expiry (unix time) of a validated owner cookie value, 0 if none."""
-    try:
-        return int((val or "").partition(".")[0])
-    except ValueError:
-        return 0
-
-
-def _get_valid_owner_cookie(handler):
-    headers = handler.headers.get_all("Cookie") or []
-    try:
-        key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
-    except FileNotFoundError:
-        return None
-    if not key:
-        return None
-    now = time.time()
-    for raw in headers:
-        for part in raw.split(";"):
-            part = part.strip()
-            if not part.startswith(OWNER_COOKIE_NAME + "="):
-                continue
-            val = part[len(OWNER_COOKIE_NAME) + 1:]
-            exp_s, sep, sig = val.partition(".")
-            if not sep or not sig:
-                continue
-            try:
-                exp = int(exp_s)
-            except ValueError:
-                continue
-            if exp < now:
-                continue
-            expect = hmac.new(key, f"owner:{exp}".encode("ascii"),
-                              hashlib.sha256).hexdigest()
-            if _ct_eq(sig, expect):
-                return val
-    return None
-
-
-def _valid_owner_cookie(handler):
-    return _get_valid_owner_cookie(handler) is not None
-
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
@@ -278,15 +184,27 @@ HOP_BY_HOP = {
 _lock = threading.Lock()
 
 
-def _read_secret(path):
-    # owner_code is meant to be hand-edited. Windows editors / PowerShell 5.1
-    # often write a UTF-8 BOM or UTF-16 ("x" > file); a BOM would otherwise
-    # become part of the secret and the right code would never match.
-    with open(path, "rb") as f:
-        raw = f.read()
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw.decode("utf-16").strip()
-    return raw.decode("utf-8-sig").strip()
+def _issue_approval():
+    code = secrets.token_urlsafe(18)
+    with tempfile.NamedTemporaryFile(dir=CONF_DIR, delete=False) as f:
+        f.write(hashlib.sha256(code.encode()).digest())
+    os.replace(f.name, APPROVAL_FILE)
+    return code
+
+
+def _consume_approval(code):
+    with _lock:
+        try:
+            with open(APPROVAL_FILE, "rb") as f:
+                age = time.time() - os.fstat(f.fileno()).st_mtime
+                digest = f.read()
+            valid = 0 <= age < APPROVAL_TTL
+            if valid and not hmac.compare_digest(digest, hashlib.sha256(code.encode()).digest()):
+                return False
+            os.unlink(APPROVAL_FILE)
+            return valid
+        except FileNotFoundError:
+            return False
 
 
 def _new_id(prefix, nbytes=24):
@@ -393,16 +311,10 @@ def _bearer_from_headers(headers):
 
 
 def _check_mcp_auth(handler):
-    """Return (ok, client_id_or_master)."""
+    """Return (ok, client_id)."""
     token = _bearer_from_headers(handler.headers)
     if not token:
         return False, None
-    try:
-        master = _read_secret(MASTER_BEARER_FILE)
-    except FileNotFoundError:
-        master = ""
-    if master and _ct_eq(token, master):
-        return True, "master"
     with _lock:
         data = _load_store()
         changed = _purge_expired(data)
@@ -950,14 +862,8 @@ class Handler(BaseHTTPRequestHandler):
         cli_name = (cli.get("name") or "").strip()
         who = f"{esc(cli_name)}（<code>{esc(client_id)}</code>）" if cli_name \
             else f"<code>{esc(client_id)}</code>"
-        cookie_val = _get_valid_owner_cookie(self)
         trusted = _redirect_trusted(redirect_uri)
         rhost = _redirect_host(redirect_uri)
-        if cookie_val and trusted:
-            auth_block = "<p>ログイン済みです。ボタンを押すだけで承認できます。</p>"
-        else:
-            auth_block = """<p>承認するにはこのマシンの <code>owner_code</code> を入力してください。</p>
-<p><input type="password" name="owner_code" placeholder="owner code" style="width:100%;padding:8px"></p>"""
         if trusted:
             warn = ""
         else:
@@ -966,7 +872,7 @@ class Handler(BaseHTTPRequestHandler):
                     f'（MCP_TRUSTED_REDIRECT_HOSTS）にありません。'
                     f'心当たりがなければ承認しないでください。承認すると、'
                     f'このマシンの操作権限がそのサイトに渡ります。</p>')
-        csrf = _csrf_token(cookie_val, client_id, redirect_uri)
+        csrf = _csrf_token(client_id, redirect_uri)
         page = f"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <title>MCP 接続の承認</title></head><body style="font-family:sans-serif;max-width:560px;margin:40px auto">
 <h2>MCP 接続の承認</h2>
@@ -974,7 +880,7 @@ class Handler(BaseHTTPRequestHandler):
 <p style="word-break:break-all">リダイレクト先: <b>{esc(rhost)}</b><br><span style="font-size:0.85em;color:#555"><code>{esc(redirect_uri)}</code></span></p>
 {warn}
 <form method="post" action="/oauth/authorize">
-{auth_block}
+<p><label>ワンタイム承認コード <input type="password" name="owner_code" autocomplete="one-time-code" required></label></p>
 <input type="hidden" name="csrf_token" value="{esc(csrf)}">
 <input type="hidden" name="client_id" value="{esc(client_id)}">
 <input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
@@ -1020,46 +926,18 @@ class Handler(BaseHTTPRequestHandler):
         client_id, redirect_uri = g("client_id"), g("redirect_uri")
         state, scope = g("state"), g("scope") or " ".join(SCOPES)
         challenge, method, resource = g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
-        cookie_val = _get_valid_owner_cookie(self)
-        one_click_ok = (bool(cookie_val) and _redirect_trusted(redirect_uri)
-                        and _valid_csrf_token(g("csrf_token"), cookie_val,
-                                              client_id, redirect_uri))
-        if one_click_ok:
-            via = "cookie"
-        else:
-            # owner_code path. It is also the fallback for a logged-in browser
-            # whose CSRF token is not bound to its current login cookie: an
-            # approval page rendered BEFORE the cookie existed (token bound to
-            # "no cookie") and submitted again after the first submit set it
-            # (double click, back/refresh, browser retry after the redirect
-            # was blocked). Such a page carries owner_code, verified exactly as
-            # in a normal owner_code approval (rate limit, constant time). The
-            # token stays cookie-bound, so a cookie-only POST (cross-site, or
-            # replaying a token from an unauthenticated GET) is still rejected.
-            stale_one_click = bool(cookie_val) and _redirect_trusted(redirect_uri)
-            supplied = g("owner_code")
-            if stale_one_click and not supplied:
-                return _send_json(self, 403, {
-                    "error": "invalid_csrf",
-                    "error_description": "approval page is stale or was not issued "
-                                         "for this login; reload it and try again"})
-            limited, retry_after = _auth_rate_limited()
-            if limited:
-                return _send_json(self, 429, {"error": "too_many_requests"},
-                                  {"Retry-After": str(retry_after)})
-            try:
-                owner = _read_secret(OWNER_CODE_FILE)
-            except FileNotFoundError:
-                owner = ""
-            via_code = bool(owner) and _ct_eq(supplied, owner)
-            if via_code:
-                _clear_auth_fails()
-                via = "owner_code"
-            else:
-                _record_auth_fail()
-                if AUTH_FAIL_DELAY > 0:
-                    time.sleep(AUTH_FAIL_DELAY)
-                return _send_json(self, 403, {"error": "access_denied"})
+        if not _valid_csrf_token(g("csrf_token"), client_id, redirect_uri):
+            return _send_json(self, 403, {"error": "invalid_csrf"})
+        limited, retry_after = _auth_rate_limited()
+        if limited:
+            return _send_json(self, 429, {"error": "too_many_requests"},
+                              {"Retry-After": str(retry_after)})
+        if not _consume_approval(g("owner_code")):
+            _record_auth_fail()
+            if AUTH_FAIL_DELAY > 0:
+                time.sleep(AUTH_FAIL_DELAY)
+            return _send_json(self, 403, {"error": "access_denied"})
+        _clear_auth_fails()
         with _lock:
             data = _load_store()
             cli = data["clients"].get(client_id)
@@ -1085,25 +963,12 @@ class Handler(BaseHTTPRequestHandler):
             }
             _save_store(data)
         print(f"{self.address_string()} approved client={client_id} "
-              f"redirect_host={_redirect_host(redirect_uri)} via={via}", flush=True)
+              f"redirect_host={_redirect_host(redirect_uri)}", flush=True)
         dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
             {"code": code, "state": state} if state else {"code": code})
-        # Remember this browser: later approvals skip the owner_code. A
-        # one-click approval keeps the current cookie while it has more than
-        # half its lifetime left: re-issuing it would change the value its
-        # CSRF token is bound to, and a resubmit of the same one-click page
-        # (which has no owner_code to fall back on) would fail invalid_csrf.
-        new_cookie = None
-        if via == "owner_code" or _owner_cookie_exp(cookie_val) - time.time() < OWNER_COOKIE_TTL / 2:
-            new_cookie = _owner_cookie_value()
         self.send_response(302)
         self.send_header("Location", dest)
         self.send_header("Cache-Control", "no-store")
-        if new_cookie:
-            self.send_header("Set-Cookie",
-                             f"{OWNER_COOKIE_NAME}={new_cookie}; "
-                             f"Max-Age={OWNER_COOKIE_TTL}; Path=/oauth; "
-                             "HttpOnly; Secure; SameSite=Lax")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -1385,10 +1250,11 @@ def main():
         os.chmod(CONF_DIR, 0o700)
     except OSError:
         pass
-    for name in (MASTER_BEARER_FILE, OWNER_CODE_FILE, COOKIE_SECRET_FILE):
-        if not os.path.exists(name):
-            _write_secret_file(name, secrets.token_urlsafe(32))
-            print(f"generated {name}")
+    if sys.argv[1:] == ["--issue"]:
+        if not sys.stdout.isatty():
+            sys.exit("承認コードは端末で発行してください。")
+        print(_issue_approval())
+        return
     with _lock:
         data = _load_store()
         _save_store(data)

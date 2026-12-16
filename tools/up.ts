@@ -5,7 +5,7 @@
 // `pnpm run down` only turns the Funnel port off.
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,6 +27,15 @@ const die = (msg: string): never => {
   console.error('[up] ' + msg);
   process.exit(1);
 };
+
+if (process.argv[2] === 'approve') {
+  const [py, pre] = python();
+  const result = spawnSync(py, [...pre, proxyScript(), '--issue'], {
+    env: { ...env, MCP_PROXY_CONF: proxyConf },
+    stdio: 'inherit',
+  });
+  process.exit(result.status ?? 1);
+}
 
 function tailscaleBin() {
   if (env.TAILSCALE) return env.TAILSCALE;
@@ -207,13 +216,6 @@ if (fr.status === 0) {
   console.error(`[up] Linux では sudo tailscale set --operator=$USER が要ることがあります。`);
 }
 
-let ownerCode = '';
-try {
-  ownerCode = readFileSync(path.join(proxyConf, 'owner_code'), 'utf8').trim();
-} catch {
-  /* created by the proxy on first start */
-}
-
 let reach = '未確認';
 if (funnelOn) {
   try {
@@ -234,8 +236,7 @@ console.log(`
 
    https://${publicHost}/mcp
 
- 承認画面で入れる owner_code:
-   ${ownerCode || '(' + path.join(proxyConf, 'owner_code') + ' を見てください)'}
+ 新しい接続を承認するときは、別の端末で pnpm run approve を実行してください。
 
  外からの疎通: ${reach}
  OpenCode:     http://127.0.0.1:${env.BRIDGE_API_PORT ?? 8790}/v1

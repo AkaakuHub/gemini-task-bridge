@@ -9,6 +9,7 @@
   "main": "src/main.ts",
   "scripts": {
     "up": "tsx tools/up.ts",
+    "approve": "tsx tools/up.ts approve",
     "down": "tsx tools/up.ts down",
     "start": "tsx src/main.ts",
     "test": "node --import tsx --test test/*.test.ts",
