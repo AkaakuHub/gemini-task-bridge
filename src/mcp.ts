@@ -38,7 +38,7 @@ export const getJobChunkInput = {
 
 export const submitResultInput = {
   job_id: z.string(),
-  content: z.string().optional().describe('Text of the reply'),
+  content: z.string().optional().describe('Final answer or text accompanying tool_calls'),
   tool_calls: z
     .array(
       z.object({
@@ -47,7 +47,11 @@ export const submitResultInput = {
       }),
     )
     .optional(),
-  finish_reason: z.enum(['stop', 'tool_calls', 'length']).optional(),
+  finish_reason: z
+    .enum(['stop', 'tool_calls', 'length'])
+    .describe(
+      'Use tool_calls with actual calls for work OpenCode must do. Use stop only for a final answer, never a progress update.',
+    ),
 };
 
 // The tools' arguments and replies are the messages in proto/gemini_task_bridge/v1/job.proto.

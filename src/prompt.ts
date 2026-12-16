@@ -5,6 +5,8 @@ const extraText = (extra: string): string => (extra && extra.trim() ? `\n\nNotes
 
 const LONG_COMMANDS = `Long commands (builds, test suites, servers, downloads): do not wait for them inside one tool call. Request them so that they run in the background and write to a log file, and save the command, the PID and the log path in .gtb/long-jobs.md in the project. In later turns, read only the end of the log (for example the last 50 lines) to see how it went, and stop the process when it is no longer needed. Do not poll it turn after turn; when nothing else needs doing, say in your answer what is running and how to check it.`;
 
+const REPLY = `For work that requires a tool, send finish_reason "tool_calls" and nonempty tool_calls in the same submission (each with a listed name and JSON object arguments). OpenCode runs them and sends the results in the next job. Never submit a progress message alone or ask the user to wait. Use finish_reason "stop" only with a complete answer in content. If submission fails, correct it and retry the same job_id before polling again.`;
+
 export function startPrompt(
   workerId: string,
   { mention = '', deviceName = '', extra = '' }: { mention?: string; deviceName?: string; extra?: string } = {},
@@ -33,7 +35,7 @@ Repeat this loop until ${t.nextJob} returns status "stop". If these three tools 
      * Only you call ${t.nextJob}, ${t.getJobChunk} and ${t.submitResult} with this worker_id. Sub-agents you start for a turn must NEVER call task-bridge tools; only a sub-agent started from "start_subagent" calls them, and only with its own subagent_worker_id.
      * Keep what you give each sub-agent short (about 10 KB of text at most). For a large batch, split it into several sub-agents rather than one with everything.
    - Work over many files or items (about 50 or more, or long text edits): if the job's tools include OpenCode's sub-agent tool ("task" or "subagent"), request it with a small part of the work each, at most 5 at once. Each one comes back to you as "start_subagent", and that sub-agent of yours reads and edits the files itself through OpenCode, so you never paste file contents into it and your own conversation stays short.
-   - Write the coding agent's next turn. Either answer in content, or request tools with tool_calls (name must be one of the listed tools, arguments a JSON object). Do not run anything yourself; OpenCode runs the tools and sends you the results in the next job.
+   - ${REPLY}
    - CRITICAL: NEVER output the coding agent's reply directly in this Gemini chat! ALWAYS deliver every reply and tool request exclusively through ${t.submitResult}, and immediately call ${t.nextJob} in the same turn (with waitForPreviousTools: true) or right after.
 4. Go back to step 1.
 
@@ -54,7 +56,7 @@ Your worker_id is ${subWorkerId}. Use only this worker_id.
 Repeat until ${t.nextJob} returns status "stop":
 1. Call ${t.nextJob} with worker_id "${subWorkerId}".
 2. If status is "idle", call it again right away, with nothing in between. The conversation is waiting for OpenCode to run the tools you asked for.
-3. If status is "job": if it has parts, call ${t.getJobChunk} for every part (try a part again if reading it fails), join payload_json_part in order and parse it as JSON. mode "full" is the whole conversation (forget what you had); mode "delta" continues it. client_system is the coding agent's instructions and tools are the tools you may call. Write the coding agent's next turn: answer in content, or request tools with tool_calls (name from the listed tools, arguments a JSON object). Do not run anything yourself; OpenCode runs the tools. Deliver it only through ${t.submitResult}, never as chat text, then go back to step 1.
+3. If status is "job": if it has parts, call ${t.getJobChunk} for every part (try a part again if reading it fails), join payload_json_part in order and parse it as JSON. mode "full" is the whole conversation (forget what you had); mode "delta" continues it. client_system is the coding agent's instructions and tools are the tools you may call. ${REPLY} Deliver it only through ${t.submitResult}, never as chat text, then go back to step 1.
 When ${t.nextJob} returns "stop", end and tell the agent that started you in one line that this sub-agent conversation is finished. Its answer has already gone to OpenCode through ${t.submitResult}.
 
 ${LONG_COMMANDS}

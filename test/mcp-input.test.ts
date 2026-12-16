@@ -25,5 +25,6 @@ test('get_job_chunk arguments match GetJobChunkRequest', () => {
 
 test('submit_result arguments match SubmitResultRequest', () => {
   sameFields(SubmitResultRequestSchema, submitResultInput);
+  assert.equal(submitResultInput.finish_reason.safeParse(undefined).success, false);
   sameFields(SubmitToolCallSchema, submitResultInput.tool_calls.unwrap().element.shape);
 });

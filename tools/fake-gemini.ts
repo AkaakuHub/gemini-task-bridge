@@ -143,7 +143,11 @@ async function runWorker(workerId: string, isSub = false): Promise<void> {
       );
     if (delayS) await new Promise((res) => setTimeout(res, delayS * 1000));
     const reply = decide(job, workerId, isSub);
-    const sub = await call(toolSubmitResult, { job_id: job.job_id, ...reply });
+    const sub = await call(toolSubmitResult, {
+      job_id: job.job_id,
+      ...reply,
+      finish_reason: reply.tool_calls?.length ? 'tool_calls' : 'stop',
+    });
     console.log(`[${workerId}] submitted ${job.job_id} ${JSON.stringify(sub)}`);
   }
 }

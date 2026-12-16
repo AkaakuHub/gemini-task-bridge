@@ -62,6 +62,17 @@ test('next_job is repeatable and submit is idempotent', async () => {
   await r.promise;
 });
 
+test('an incomplete tool request leaves the job available for correction', async () => {
+  const b = mk();
+  const request = b.submitRequest({ messages: [{ role: 'user', content: 'check' }], tools });
+  await b.nextJob('W1', 1);
+  const job_id = request.jobId;
+  assert.throws(() => b.submitResult({ job_id, finish_reason: 'tool_calls', content: 'Checking' }));
+  assert.equal(b.state().open_jobs, 1);
+  b.submitResult({ job_id, finish_reason: 'tool_calls', tool_calls: [{ name: 'bash', arguments: {} }] });
+  assert.equal((await request.promise).tool_calls.length, 1);
+});
+
 test('unknown tool names are refused so Gemini can fix them', async () => {
   const b = mk();
   const r = b.submitRequest({ messages: [sys, { role: 'user', content: 'q' }], tools });

@@ -515,6 +515,9 @@ export class Broker {
     if (job.status !== 'assigned') {
       return { accepted: false, reason: `job is ${job.status}; nothing to do, call ${this.tools.nextJob} again` };
     }
+    if (finish_reason === 'tool_calls' && !tool_calls.length) {
+      throw new BridgeError('missing_tool_calls', 'Send the requested tools in tool_calls for this same job_id.');
+    }
     const names = new Set(job.tools.map((t) => t.name));
     const calls: ResultToolCall[] = [];
     for (const tc of tool_calls ?? []) {
